@@ -269,6 +269,10 @@ internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): S
         browserClientMode = source.browserClientMode,
         experimentalDynamicNetworkAdjustment = source.experimentalDynamicNetworkAdjustment,
         experimentalDynamicMinimumBitrateMbps = source.experimentalDynamicMinimumBitrateMbps,
+    ).withRecordingOptionsFrom(source)
+
+internal fun StreamSettings.withRecordingOptionsFrom(source: StreamSettings): StreamSettings =
+    copy(
         recordingBitrateMbps = source.recordingBitrateMbps,
         recordingFps = source.recordingFps,
         recordingSharpeningEnabled = source.recordingSharpeningEnabled,
@@ -513,6 +517,7 @@ data class AndroidTouchSettings(
     val leftOffsetYDp: Float = 0f,
     val rightOffsetXDp: Float = 0f,
     val rightOffsetYDp: Float = 0f,
+    val mouseTapToClick: Boolean = true,
     val mouseDirectClick: Boolean = false,
     val mouseButtonDragEnabled: Boolean = false,
     /** Opt-in: relative slides and completed double taps for absolute clicks. */
@@ -718,6 +723,7 @@ data class AppSettings(
     val streamKeyboardClearConfirmationDisabled: Boolean = false,
     val streamKeyboardButtonPosition: StreamKeyboardButtonPosition = StreamKeyboardButtonPosition(),
     val showAntiAfkIndicator: Boolean = true,
+    val hideStreamWarnings: Boolean = false,
     val showStatsOnLaunch: Boolean = true,
     val streamStatsStyle: StreamStatsStyle = StreamStatsStyle.Compact,
     val streamStatsPosition: StreamStatsPosition = StreamStatsPosition.Right,
@@ -740,6 +746,7 @@ data class AppSettings(
     val controllerMode: Boolean = false,
     val controllerUiSounds: Boolean = true,
     val controllerMouseEmulation: Boolean = false,
+    val holdSelectForMouseMode: Boolean = false,
     /** Automatically enable the right-stick launcher cursor at the start of TV streams. */
     val controllerMouseAutoArmOnTv: Boolean = true,
     /** Capture an external mouse during gameplay so Android system edges cannot steal it. */
@@ -1521,7 +1528,7 @@ internal fun gameMembershipRequirement(
 
 /** A catalog property, independent of whether this account already has the required plan. */
 internal fun GameInfo.hasPremiumMembershipMarker(): Boolean =
-    membershipTierLabel?.let { label ->
+    partnerPremiumMarker || membershipTierLabel?.let { label ->
         val normalized = normalizeMembershipTier(label)
         // GFN localizes minimumMembershipTierLabel in the Arabic catalog.
         label.trim() == "مميز" || normalized.contains("PREMIUM") ||
@@ -1737,6 +1744,7 @@ data class GameInfo(
     val isInLibrary: Boolean = false,
     val selectedVariantIndex: Int = 0,
     val variants: List<GameVariant> = emptyList(),
+    val partnerPremiumMarker: Boolean = false,
 )
 
 private val primaryCatalogStoreKeys = setOf(
@@ -1923,6 +1931,7 @@ internal fun mergeGameInfo(left: GameInfo, right: GameInfo): GameInfo {
         screenshotUrls = (left.screenshotUrls + right.screenshotUrls).distinct(),
         tvBannerUrl = left.tvBannerUrl ?: right.tvBannerUrl,
         playType = left.playType ?: right.playType,
+        partnerPremiumMarker = left.partnerPremiumMarker || right.partnerPremiumMarker,
         membershipTierLabel = left.membershipTierLabel ?: right.membershipTierLabel,
         publisherName = left.publisherName ?: right.publisherName,
         contentRatings = (left.contentRatings + right.contentRatings).distinct(),
@@ -2040,6 +2049,15 @@ data class MediaConnectionInfo(
     val port: Int,
 )
 
+/** One CloudMatch port mapping, named as the native NVST context expects it. */
+@Serializable
+data class NvstConnectionInfo(
+    val ip: String,
+    val port: Int,
+    val usage: Int,
+    val protocol: Int? = null,
+)
+
 @Serializable
 data class NegotiatedStreamProfile(
     val resolution: String? = null,
@@ -2135,6 +2153,10 @@ data class SessionInfo(
     val mediaConnectionInfo: MediaConnectionInfo? = null,
     /** Explicit usage-17 BUNDLE mapping; native transport falls back to mediaConnectionInfo. */
     val bundleConnectionInfo: MediaConnectionInfo? = null,
+    /** Only MY YES needs the full set of mappings for peerless SETUP. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val nvstConnections: List<NvstConnectionInfo> = emptyList(),
     val negotiatedStreamProfile: NegotiatedStreamProfile? = null,
     val monitorSnapshot: SessionMonitorSnapshot? = null,
     val requestedStreamingFeatures: StreamingFeatures? = null,

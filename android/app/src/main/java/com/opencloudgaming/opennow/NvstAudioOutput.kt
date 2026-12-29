@@ -9,7 +9,6 @@ import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-private const val NVST_AUDIO_PENDING_LIMIT_BYTES = 19_200
 private const val NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS = 5_000L
 
 /** Android's Opus decoder; partial writes retain PCM within a bounded 100 ms queue. */
@@ -278,7 +277,6 @@ internal class NvstAudioOutput(
 
     fun drain() {
         drainPcm()
-        val codec = decoder ?: return
         repeat(8) {
             val output = codec.dequeueOutputBuffer(info, 0)
             if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) return@repeat
@@ -373,7 +371,8 @@ internal class NvstAudioOutput(
 
     private fun diagnosticSummary(event: String): String =
         "NVST audio event=$event droppedOpusPackets=$droppedOpusPackets " +
-            "droppedPcmBytes=$droppedPcmBytes pendingPcmBytes=$pendingBytes peakPendingPcmBytes=$peakPendingBytes"
+            "droppedPcmBytes=${pending.droppedBytes} pendingPcmBytes=${pending.size} " +
+            "peakPendingPcmBytes=${pending.peakBytes} trackFrames=${track.bufferSizeInFrames} trackUnderruns=${track.underrunCount}"
 
     fun close() {
         try {

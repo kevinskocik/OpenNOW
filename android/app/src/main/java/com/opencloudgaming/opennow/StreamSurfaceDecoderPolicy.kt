@@ -51,9 +51,17 @@ internal fun supportsFireTvBoostProfile(width: Int, height: Int, fps: Int, maxBi
     fps == 60 && ((width == 3840 && height == 2160) ||
         (width == 2560 && height == 1440 && maxBitrateMbps == 50))
 
+internal fun supportedSurfaceDecoder(base: String, preferred: String, supports: (String) -> Boolean): String? =
+    when {
+        supports(preferred) -> preferred
+        preferred != base && supports(base) -> base
+        else -> null
+    }
+
 internal fun sdrSurfaceDecoderConfiguration(
     codec: VideoCodec,
     approvedDecoderName: String,
+    preferredName: String,
     width: Int,
     height: Int,
     fps: Int,
@@ -67,10 +75,9 @@ internal fun sdrSurfaceDecoderConfiguration(
 ): SurfaceDecoderConfiguration? {
     if (width <= 0 || height <= 0 || fps <= 0) return null
     val mime = codec.mediaMimeType()
-    val name = LowLatencyVideoDecoder.selectStreamCodecName(approvedDecoderName, lowLatency)
-    val supported = runCatching {
-        val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { it.name == name }
-            ?: return@runCatching false
+    val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull() ?: return null
+    fun supports(name: String) = runCatching {
+        val info = infos.firstOrNull { it.name == name } ?: return@runCatching false
         val caps = info.getCapabilitiesForType(mime)
         if (main10Sdr && (codec != VideoCodec.H265 || caps.profileLevels.none {
                 it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
@@ -78,7 +85,12 @@ internal fun sdrSurfaceDecoderConfiguration(
         !info.isEncoder && CodecProbe.isOpenNowHardwareDecoderAllowed(info) &&
             caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
     }.getOrDefault(false)
-    if (!supported) return null
+    val name = supportedSurfaceDecoder(approvedDecoderName, preferredName, ::supports) ?: return null
+    val useStandard = if (name == preferredName) {
+        standardLowLatency
+    } else {
+        shouldEnableMediaTekStandardLowLatency(name, fps, supportsStandardLowLatencyDecoder(name, mime))
+    }
     val mediaTekHints = fireTvLowLatency && !lowLatency && codec == VideoCodec.H265 &&
         name.equals("OMX.MTK.VIDEO.DECODER.HEVC", ignoreCase = true) && fps == 60
     val boost = mediaTekHints && fireTvDecodeBoost &&
@@ -89,7 +101,7 @@ internal fun sdrSurfaceDecoderConfiguration(
         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
         // Leave SDR colorimetry to the HEVC VUI. Do not inject HDR transfer or mastering metadata.
         if (main10Sdr) setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-        if (tunePerformance) LowLatencyVideoDecoder.applyStreamFormat(this, name, fps, lowLatency, standardLowLatency)
+        if (tunePerformance) LowLatencyVideoDecoder.applyStreamFormat(this, name, fps, lowLatency, useStandard)
         if (mediaTekHints) LowLatencyVideoDecoder.applyMediaTekHints(this)
         if (boost) {
             // Resource hints only. Do not change stream cadence or frame-drop policy.
@@ -102,10 +114,10 @@ internal fun sdrSurfaceDecoderConfiguration(
         if (mediaTekHints) {
             // Isolate the platform request from unsupported vendor extensions.
             if (boost) LowLatencyVideoDecoder.applyLowLatencyParameters({ decoder.setParameters(it) }, true, false)
-            LowLatencyVideoDecoder.applyLowLatencyParameters({ decoder.setParameters(it) }, standardLowLatency && !boost, true)
+            LowLatencyVideoDecoder.applyLowLatencyParameters({ decoder.setParameters(it) }, useStandard && !boost, true)
             NativeInputDiagnostics.addRetained("firetv-low-latency",
-                "Requested HEVC MediaTek hints codec=$name platformLowLatency=$standardLowLatency boost=$boost")
-        } else LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, standardLowLatency)
+                "Requested HEVC MediaTek hints codec=$name platformLowLatency=$useStandard boost=$boost")
+        } else LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, useStandard)
     }
 }
 
