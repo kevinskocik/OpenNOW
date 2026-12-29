@@ -5,6 +5,28 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GamepadStateBurstLimiterTest {
+    @Test fun fastMotionShortensOnlyTheStickInterval() {
+        val limiter = GamepadStateBurstLimiter()
+        assertEquals(0, limiter.offer(0, 0, fastMotion = true))
+        assertNull(limiter.offer(0, 1, fastMotion = true))
+        assertEquals(1L, limiter.delayUntilFlushMs(1))
+        assertEquals(0, limiter.offer(0, 2, fastMotion = true))
+        assertEquals(0, limiter.offer(0, 2, leftTrigger = 1, fastMotion = true))
+        assertEquals(0, limiter.offer(0, 2, fastMotion = true))
+        assertNull(limiter.offer(0, 4))
+        assertEquals(2L, limiter.delayUntilFlushMs(4))
+    }
+
+    @Test
+    fun sustainedMotionAllows250UpdatesPerSecondAndFlushesTheLatestSample() {
+        val limiter = GamepadStateBurstLimiter()
+        val sends = (0L until 1000L).filter { limiter.offer(0, it) != null }
+        assertEquals((0L until 1000L step 4).toList(), sends)
+        assertEquals(1L, limiter.delayUntilFlushMs(999))
+        assertEquals(0, limiter.flush(1000))
+        assertNull(limiter.flush(1001))
+    }
+
     @Test
     fun quickHatTapPreservesPressAndReleaseInsideOneStickInterval() {
         val limiter = GamepadStateBurstLimiter(minimumIntervalMs = 16)
@@ -86,7 +108,8 @@ class GamepadStateBurstLimiterTest {
         val limiter = GamepadStateBurstLimiter(minimumIntervalMs = 16)
 
         assertEquals(0, limiter.offer(0, 100, neutralSticks = 3))
-        assertNull(limiter.offer(0, 102, neutralSticks = 2)) // Left stick moves.
+        assertEquals(0, limiter.offer(0, 102, neutralSticks = 2)) // Left stick moves.
+        assertNull(limiter.offer(0, 103, neutralSticks = 2))
         assertEquals(0, limiter.offer(0, 104, neutralSticks = 3)) // Left stick released.
         assertNull(limiter.flush(116)) // The superseded movement must not reappear.
     }

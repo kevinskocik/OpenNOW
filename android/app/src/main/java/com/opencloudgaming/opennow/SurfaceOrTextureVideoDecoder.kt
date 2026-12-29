@@ -4,14 +4,16 @@ import org.webrtc.EncodedImage
 import org.webrtc.VideoCodecStatus
 import org.webrtc.VideoDecoder
 
-/** One-way fallback within the existing transport; never repeatedly retries a failed surface. */
+/** Fire TV NVST can retry direct output once. A switch to textures is final for this decoder. */
 internal class SurfaceOrTextureVideoDecoder(
     private val surfaceDecoder: VideoDecoder,
     private val textureDecoder: VideoDecoder,
     private val useSurface: () -> Boolean,
     private val surfaceFailure: () -> String?,
     private val requestTexture: (String) -> Unit,
+    private val prepareDirectRetry: ((String) -> Unit)? = null,
 ) : VideoDecoder {
+    private var retried = false
     private var settings: VideoDecoder.Settings? = null
     private var callback: VideoDecoder.Callback? = null
     private var active: VideoDecoder? = null
@@ -40,26 +42,46 @@ internal class SurfaceOrTextureVideoDecoder(
         if (active == null) return VideoCodecStatus.UNINITIALIZED
         val initialFailure = surfaceFailure()
         if (!usingTexture && (!useSurface() || initialFailure != null)) {
+            if (initialFailure != null && useSurface() && canRetry()) return retryDirect(initialFailure)
             val initialized = switchToTexture(initialFailure ?: "texture frames requested")
             if (initialized != VideoCodecStatus.OK) return initialized
         }
         val result = active!!.decode(frame, info)
         val decodeFailure = surfaceFailure()
         if (!usingTexture && decodeFailure != null) {
+            if (useSurface() && canRetry()) return retryDirect(decodeFailure)
             val initialized = switchToTexture(decodeFailure)
             return if (initialized == VideoCodecStatus.OK) textureDecoder.decode(frame, info) else initialized
         }
         return result
     }
 
+    private fun canRetry() = prepareDirectRetry != null && !retried
+
+    private fun retryDirect(reason: String): VideoCodecStatus {
+        retried = true
+        active = null
+        val released = surfaceDecoder.release()
+        if (released != VideoCodecStatus.OK) return released
+        prepareDirectRetry!!.invoke(reason)
+        active = surfaceDecoder
+        val result = surfaceDecoder.initDecode(settings, callback)
+        // Never replay borrowed input or send a delta into a fresh codec. NO_OUTPUT
+        // makes NVST retire the packet and request a keyframe without reconnecting.
+        if (result == VideoCodecStatus.OK) return VideoCodecStatus.NO_OUTPUT
+        val fallback = switchToTexture("surface retry initialization failed")
+        return if (fallback == VideoCodecStatus.OK) VideoCodecStatus.NO_OUTPUT else fallback
+    }
+
     private fun switchToTexture(reason: String): VideoCodecStatus {
+        // Hiding the direct SurfaceView abandons its native window. MediaCodec
+        // must finish disconnecting from it first, even if configure failed.
+        val previous = active
+        active = null
+        val released = previous?.release()
+        if (released != null && released != VideoCodecStatus.OK) return released
         usingTexture = true
         requestTexture(reason)
-        val released = active?.release()
-        if (released != null && released != VideoCodecStatus.OK) {
-            active = null
-            return released
-        }
         active = textureDecoder
         // The ordinary hardware texture decoder requests a keyframe after init. Its recovery
         // stays inside the current WebRTC/NVST session rather than reconnecting signaling.

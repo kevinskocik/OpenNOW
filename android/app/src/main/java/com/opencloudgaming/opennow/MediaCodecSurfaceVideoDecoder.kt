@@ -2,10 +2,13 @@ package com.opencloudgaming.opennow
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.os.SystemClock
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
+import com.opencloudgaming.opennow.NvstVideoPipeline.Count
 import android.util.LongSparseArray
 import org.webrtc.EncodedImage
 import org.webrtc.VideoCodecStatus
@@ -45,11 +48,18 @@ internal class MediaCodecSurfaceBuffer(
     }
 }
 
-internal class DecoderSurfaceTarget(val surface: Surface)
+// Between display (-4) and urgent display (-8). Reserve this for brief
+// video handoffs, leaving packet processing and controller scheduling alone.
+internal const val FIRE_TV_VIDEO_PRIORITY = Process.THREAD_PRIORITY_DISPLAY - 2
+
+internal class DecoderSurfaceTarget(val surface: Surface) {
+    @Volatile var refresh: DisplayRefresh? = null
+}
 
 internal data class SurfaceDecoderConfiguration(
     val name: String,
     val format: MediaFormat,
+    val boosted: Boolean = false,
     val onStarted: (MediaCodec) -> Unit = {},
 )
 
@@ -59,16 +69,25 @@ internal class MediaCodecSurfaceVideoDecoder(
     private val surface: () -> DecoderSurfaceTarget?,
     private val hdr: Boolean,
     private val presentationMode: SurfacePresentationMode = SurfacePresentationMode.MediaCadence,
+    private val fireTvNvst: Boolean = false,
+    private val pipeline: NvstVideoPipeline? = null,
     private val configuration: (Int, Int, Int) -> SurfaceDecoderConfiguration?,
 ) : VideoDecoder {
-    private data class FrameInfo(val timestampNs: Long, val rotation: Int, val queuedAtMs: Long, val size: Int)
+    private data class FrameInfo(val timestampNs: Long, val rotation: Int, val queuedAtMs: Long, val size: Int,
+        var stageStartNs: Long)
     private data class PendingFrame(val buffer: ByteBuffer, val info: FrameInfo)
-    private val encodedBuffers = SurfaceEncodedBufferPool()
+    private val encodedBuffers = MediaBufferPool(
+        compact = fireTvNvst && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync,
+    )
     private val pendingFrames = java.util.ArrayDeque<PendingFrame>()
     private val inputSlots = java.util.ArrayDeque<Int>()
     private val lock = Any()
-    private val queuePolicy = SurfaceDecoderQueuePolicy(fps)
-    private val presentationClock = SurfacePresentationClock(fps, presentationMode)
+    private val buffering = SurfaceBufferingPolicy()
+    private var boostParameters: ((MediaCodec) -> Unit)? = null
+    var retryWithBoost = false
+        private set
+    private val queuePolicy = SurfaceDecoderQueuePolicy(fps, fireTvNvst)
+    private val presentationClock = SurfacePresentationClock(fps, presentationMode, fireTvNvst)
     private var queuedBytes = 0L
     private var inputCount = 0
     private var outputCount = 0
@@ -90,8 +109,22 @@ internal class MediaCodecSurfaceVideoDecoder(
     private var needsKeyFrame = true
     private var running = false
     private var callbackThread: HandlerThread? = null
-    @Volatile var failureReason: String? = null
-        private set
+    private var telemetry: Handler? = null
+    private var renderTiming: SurfaceRenderTiming? = null
+    @Volatile private var failureReason: String? = null
+
+    // A callback from an abandoned window belongs to that target. Let decode()
+    // bind the replacement on a keyframe without spending the direct retry.
+    fun currentSurfaceFailure(): String? {
+        if (!fireTvNvst || failureReason == null) return failureReason
+        return synchronized(lock) {
+            val bound = outputSurface
+            if (bound != null && (surface() !== bound || !bound.surface.isValid)) {
+                stopCodecLocked()
+            }
+            failureReason
+        }
+    }
 
     override fun initDecode(settings: VideoDecoder.Settings?, decodeCallback: VideoDecoder.Callback?): VideoCodecStatus {
         if (settings == null || decodeCallback == null) return VideoCodecStatus.ERR_PARAMETER
@@ -102,7 +135,19 @@ internal class MediaCodecSurfaceVideoDecoder(
             callback = decodeCallback
             failureReason = null
             needsKeyFrame = true
-            callbackThread = HandlerThread("OpenNOW-surface-codec").also { it.start() }
+            val priority = when {
+                fireTvNvst && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync ->
+                    FIRE_TV_VIDEO_PRIORITY
+                fireTvNvst -> Process.THREAD_PRIORITY_DISPLAY
+                else -> Process.THREAD_PRIORITY_DEFAULT
+            }
+            callbackThread = HandlerThread("OpenNOW-surface-codec", priority).also { it.start() }
+            if (pipeline != null && presentationMode.adaptive) {
+                // Keep batched render notifications and diagnostics off the codec looper.
+                val worker = HandlerThread("OpenNOW-render-stats").also { it.start() }
+                telemetry = Handler(worker.looper)
+            }
+            retryWithBoost = false
             running = true
         }
         return VideoCodecStatus.OK
@@ -122,6 +167,24 @@ internal class MediaCodecSurfaceVideoDecoder(
         }
         if (needsKeyFrame && frame.frameType != EncodedImage.FrameType.VideoFrameKey) return@synchronized VideoCodecStatus.ERROR
         try {
+            val boost = boostParameters
+            if (boost != null) {
+                when (buffering.input(frame.frameType == EncodedImage.FrameType.VideoFrameKey)) {
+                    SurfaceBufferingPolicy.Action.REAPPLY -> {
+                        pipeline?.count(Count.boostReapplies)
+                        boost(checkNotNull(codec))
+                    }
+                    SurfaceBufferingPolicy.Action.REQUEST_IDR -> {
+                        pipeline?.count(Count.bufferIdrs)
+                        pipeline?.requestBufferingIdr = true
+                    }
+                    SurfaceBufferingPolicy.Action.RESTART -> {
+                        pipeline?.count(Count.bufferRestarts)
+                        stopCodecLocked()
+                    }
+                    SurfaceBufferingPolicy.Action.NONE -> Unit
+                }
+            }
             if (codec == null) {
                 val selected = configuration(nextWidth, nextHeight, fps)
                     ?: return@synchronized failLocked("unsupported size/rate/profile")
@@ -133,24 +196,85 @@ internal class MediaCodecSurfaceVideoDecoder(
                 val decoder = MediaCodec.createByCodecName(selected.name)
                 // Publish before configuring so failures and late callbacks can be released safely.
                 codec = decoder
+                outputSurface = target
                 val codecGeneration = generation
-                decoder.setCallback(codecCallbacks(codecGeneration), Handler(callbackThread!!.looper))
+                val handler = Handler(callbackThread!!.looper)
+                decoder.setCallback(codecCallbacks(codecGeneration), handler)
                 selected.format.setInteger(MediaFormat.KEY_ROTATION, rotation)
                 decoder.configure(selected.format, target.surface, null, 0)
                 decoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                outputSurface = target
                 decoder.start()
+                pipeline?.let { trace ->
+                    trace.count(Count.starts)
+                    try {
+                        val timing = telemetry?.let {
+                            SurfaceRenderTiming(trace, fps, Build.MODEL, Build.VERSION.SDK_INT, selected.name)
+                        }
+                        decoder.setOnFrameRenderedListener({ _, ptsUs, timeNs ->
+                            if (timing != null) timing.rendered(ptsUs, timeNs) else trace.rendered(timeNs)
+                        }, telemetry ?: handler)
+                        renderTiming = timing
+                    } catch (_: RuntimeException) {
+                        // Optional vendor telemetry must never trigger decoder fallback.
+                        trace.count(Count.listenerError)
+                    }
+                }
+                pipeline?.codecOutput = "outputBits=unknown"
+                pipeline?.hevcInput = null
                 selected.onStarted(decoder)
+                if (selected.boosted) {
+                    pipeline?.count(Count.boostStarts)
+                    boostParameters = selected.onStarted
+                }
                 failureReason = null
                 NativeInputDiagnostics.addRetained("surface-decoder",
                     "MediaCodec direct surface decoder=${selected.name} size=${width}x$height fps=$fps hdr=$hdr async=true presentation=$presentationMode")
             }
             val nowMs = SystemClock.elapsedRealtime()
+            val pending = pendingFrames.peekFirst()
+            if (pending != null && queuePolicy.staleStartupQueue(pending.info.queuedAtMs, nowMs)) {
+                val count = pendingFrames.size
+                pipeline?.count(Count.stale, count)
+                while (pendingFrames.isNotEmpty()) {
+                    val stale = pendingFrames.removeFirst()
+                    queuedBytes -= stale.info.size
+                    encodedBuffers.recycle(stale.buffer)
+                }
+                needsKeyFrame = true
+                NativeInputDiagnostics.addRetained("nvst.surface-resync", "NVST direct startup discarded=$count")
+                if (frame.frameType != EncodedImage.FrameType.VideoFrameKey) return@synchronized VideoCodecStatus.NO_OUTPUT
+            }
+            // Only metadata remains after queueInputBuffer. A very late callback
+            // for a retired timestamp follows the existing unmatched release path.
+            while (frames.size() > 0 &&
+                queuePolicy.canRetireSubmitted(frames.keyAt(0), frames.valueAt(0).queuedAtMs, nowMs)) {
+                queuedBytes -= frames.valueAt(0).size
+                frames.removeAt(0)
+                pipeline?.count(Count.retiredInputs)
+            }
             val oldestMs = minOf((if (frames.size() > 0) frames.valueAt(0).queuedAtMs else nowMs),
                 pendingFrames.peekFirst()?.info?.queuedAtMs ?: nowMs)
             queuePolicy.failure(frames.size() + pendingFrames.size, queuedBytes + frame.buffer.remaining(),
-                nowMs - oldestMs, nowMs)?.let { return@synchronized failLocked(it) }
-            val frameInfo = FrameInfo(frame.captureTimeNs, frame.rotation, nowMs, frame.buffer.remaining())
+                nowMs - oldestMs, nowMs)?.let { reason ->
+                if (!queuePolicy.takeDirectRecovery()) {
+                    // The format was accepted. A full queue is not a tuning rejection.
+                    retryWithBoost = boostParameters != null
+                    return@synchronized failLocked(reason)
+                }
+                // Release all queued references and keep the same SurfaceView and NVST
+                // session. NO_OUTPUT asks for a fresh IDR to configure a new codec.
+                pipeline?.count(Count.queueRestarts)
+                NativeInputDiagnostics.addRetained("nvst.surface-restart",
+                    "NVST restarting direct codec: $reason pending=${pendingFrames.size} inCodec=${frames.size()}")
+                stopCodecLocked()
+                return@synchronized VideoCodecStatus.NO_OUTPUT
+            }
+            if (pipeline != null && frame.frameType == EncodedImage.FrameType.VideoFrameKey &&
+                codec?.name?.contains("hevc", ignoreCase = true) == true) {
+                hevcPrecision(frame.buffer)?.let { pipeline.hevcInput = it }
+            }
+            val frameInfo = FrameInfo(frame.captureTimeNs, frame.rotation, nowMs, frame.buffer.remaining(),
+                if (pipeline != null) System.nanoTime() else 0L)
             queuedBytes += frameInfo.size
             needsKeyFrame = false
             if (pendingFrames.isEmpty() && inputSlots.isNotEmpty()) {
@@ -177,22 +301,27 @@ internal class MediaCodecSurfaceVideoDecoder(
         }
 
         override fun onOutputBufferAvailable(decoder: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            val callbackNs = if (pipeline != null || boostParameters != null) System.nanoTime() else 0L
             val delivery = synchronized(lock) {
                 if (!isCurrentCodec(decoder, codecGeneration)) return
                 try {
                     outputCallbackCount++
-                    val frame = frames[info.presentationTimeUs]
+                    val ptsUs = info.presentationTimeUs
+                    val frame = frames[ptsUs]
                     frames.remove(info.presentationTimeUs)
                     if (frame != null) queuedBytes -= frame.size
                     if (frame == null || failureReason != null || info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        pipeline?.count(if (frame == null) Count.unmatched else Count.discarded)
                         if (frame == null) NativeInputDiagnostics.addRetained("surface-unmatched-output",
                             "surface output unmatched ptsUs=${info.presentationTimeUs} flags=${info.flags} " +
                                 "oldestPtsUs=${(if (frames.size() > 0) frames.keyAt(0) else null)} newestPtsUs=$nextPtsUs callbacks=$outputCallbackCount")
                         decoder.releaseOutputBuffer(index, false)
                         return
                     }
-                    queuePolicy.outputProduced(SystemClock.elapsedRealtime())
+                    queuePolicy.outputProduced(SystemClock.elapsedRealtime(), ptsUs)
                     outputCount++
+                    if (boostParameters != null) buffering.output(callbackNs - frame.stageStartNs, nextPtsUs > ptsUs)
+                    pipeline?.output(frame.stageStartNs, callbackNs = callbackNs, laterInputQueued = nextPtsUs > ptsUs)
                     val buffer = MediaCodecSurfaceBuffer(outputWidth, outputHeight) { render ->
                         synchronized(lock) {
                             if (!isCurrentCodec(decoder, codecGeneration)) false
@@ -200,12 +329,25 @@ internal class MediaCodecSurfaceVideoDecoder(
                                 val present = render && failureReason == null && surface() === outputSurface && outputSurface?.surface?.isValid == true
                                 // WebRTC has already paced sink delivery. Only direct NVST
                                 // callbacks need an additional media clock for SurfaceView.
-                                if (present) decoder.releaseOutputBuffer(index,
-                                    presentationClock.next(frame.timestampNs, System.nanoTime()))
-                                else decoder.releaseOutputBuffer(index, false)
                                 if (present) {
+                                    val now = System.nanoTime()
+                                    val refresh = outputSurface?.refresh
+                                    val target = presentationClock.next(frame.timestampNs, now, refresh)
+                                    renderTiming?.schedule(ptsUs, presentationClock.expectedVsyncNs, target, refresh?.periodNs ?: 0L, now)
+                                    if (fireTvNvst && presentationMode == SurfacePresentationMode.Immediate) {
+                                        decoder.releaseOutputBuffer(index, true)
+                                    } else {
+                                        decoder.releaseOutputBuffer(index, target)
+                                    }
+                                    pipeline?.submitted(target, now, refresh?.periodNs ?: 0L, presentationClock.expectedVsyncNs)
+                                    if (renderTiming != null && target - now > 1_500_000_000L / fps.coerceAtLeast(1)) {
+                                        pipeline?.count(Count.extendedLead)
+                                    }
                                     presentedCount++
                                     retainProgressLocked()
+                                } else {
+                                    decoder.releaseOutputBuffer(index, false)
+                                    pipeline?.count(Count.discarded)
                                 }
                                 present
                             } catch (error: Exception) {
@@ -238,6 +380,16 @@ internal class MediaCodecSurfaceVideoDecoder(
                     outputWidth = croppedDimension(format, "crop-left", "crop-right", MediaFormat.KEY_WIDTH, width)
                     outputHeight = croppedDimension(format, "crop-top", "crop-bottom", MediaFormat.KEY_HEIGHT, height)
                     require(outputWidth > 0 && outputHeight > 0)
+                    pipeline?.let { trace ->
+                        // Opaque surfaces often omit precision. Never infer output depth from the input profile.
+                        fun value(key: String) = runCatching { format.integerOrNull(key) }.getOrNull()
+                        val color = value(MediaFormat.KEY_COLOR_FORMAT)
+                        val depth = value("bit-depth") ?: value("bit-depth-luma") ?:
+                            if (color == android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010) 10 else null
+                        trace.codecOutput = "outputBits=${depth ?: "unknown"} outputColor=$color" +
+                            " outputProfile=${value(MediaFormat.KEY_PROFILE)} outputTransfer=${value(MediaFormat.KEY_COLOR_TRANSFER)}" +
+                            " outputStandard=${value(MediaFormat.KEY_COLOR_STANDARD)}"
+                    }
                     NativeInputDiagnostics.addRetained("codec-output-format",
                         "MediaCodec direct output hdrRequested=$hdr format=$format")
                     if (hdr && !hdrOutputColorSupported(format.integerOrNull(MediaFormat.KEY_COLOR_STANDARD),
@@ -293,7 +445,10 @@ internal class MediaCodecSurfaceVideoDecoder(
         input.put(source.duplicate())
         nextPtsUs = maxOf(nextPtsUs + 1, info.timestampNs / 1000)
         frames.append(nextPtsUs, info)
+        val inputNs = if (pipeline != null || boostParameters != null) System.nanoTime() else 0L
         decoder.queueInputBuffer(index, 0, info.size, nextPtsUs, 0)
+        pipeline?.queued(inputNs - info.stageStartNs, System.nanoTime() - inputNs)
+        info.stageStartNs = inputNs
         inputCount++
     }
 
@@ -307,13 +462,18 @@ internal class MediaCodecSurfaceVideoDecoder(
         val previous = codec
         codec = null
         outputSurface = null
+        failureReason = null
+        pipeline?.count(Count.flushed, frames.size() + pendingFrames.size)
         frames.clear()
         inputSlots.clear()
         pendingFrames.clear()
         encodedBuffers.clear()
         queuedBytes = 0
         queuePolicy.reset()
+        buffering.reset()
+        boostParameters = null
         presentationClock.reset()
+        renderTiming = null
         inputCount = 0
         outputCount = 0
         outputCallbackCount = 0
@@ -329,6 +489,8 @@ internal class MediaCodecSurfaceVideoDecoder(
         val worker = synchronized(lock) {
             running = false
             stopCodecLocked()
+            telemetry?.looper?.quitSafely()
+            telemetry = null
             callback = null
             callbackThread.also { callbackThread = null }
         }
@@ -341,9 +503,11 @@ internal class MediaCodecSurfaceVideoDecoder(
 
     private fun retainProgressLocked() {
         if (presentedCount == 1 || presentedCount % fps.coerceAtLeast(1) == 0) {
-            NativeInputDiagnostics.addRetained("surface-decoder-progress",
-                "MediaCodec direct surface progress input=$inputCount output=$outputCount presented=$presentedCount " +
-                    "pending=${pendingFrames.size} inCodec=${frames.size()} queuedBytes=$queuedBytes hdr=$hdr")
+            val message = "MediaCodec direct surface progress input=$inputCount output=$outputCount presented=$presentedCount " +
+                    "pending=${pendingFrames.size} inCodec=${frames.size()} queuedBytes=$queuedBytes hdr=$hdr"
+            val stats = telemetry
+            if (stats == null) NativeInputDiagnostics.addRetained("surface-decoder-progress", message)
+            else stats.post { NativeInputDiagnostics.addRetained("surface-decoder-progress", message) }
         }
     }
 }

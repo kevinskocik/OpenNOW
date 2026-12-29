@@ -1,0 +1,11 @@
+build,seconds,component,percentOfOneCore
+Pacing,202.92,Audio worker,12.57
+Pacing,202.92,Bundle receiver,11.89
+Pacing,202.92,Video receiver,45.64
+Pacing,202.92,Surface callback,2.43
+Pacing,202.92,MediaCodec loop threads,5.23
+Phase,239.79,Audio worker,11.12
+Phase,239.79,Video receiver,47.46
+Phase,239.79,Surface callback,2.6
+Phase,239.79,MediaCodec loop threads,5.75
+Phase,239.79,Bundle receiver,12.11

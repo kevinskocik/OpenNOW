@@ -851,11 +851,14 @@ name = "opennow-streamer-transport"
 version = "0.2.0"
 dependencies = [
  "aes",
+ "aws-lc-sys",
  "crc32fast",
  "ctr",
  "getrandom 0.3.4",
  "ghash",
  "hmac",
+ "libc",
+ "memchr",
  "opennow-streamer-protocol",
  "serde_json",
  "sha1",

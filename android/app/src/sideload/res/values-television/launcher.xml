@@ -1,0 +1,4 @@
+<resources>
+    <!-- Some TV launchers use the application icon instead of the Leanback banner. -->
+    <item name="opennow_launcher" type="drawable">@drawable/opennow_banner</item>
+</resources>

@@ -1,0 +1,31 @@
+build,seconds,component,percentOfOneCore
+Phase,239.79,MediaCodec loop threads,5.75
+Phase,239.79,Bundle receiver,12.11
+Phase,239.79,Video receiver,47.46
+Phase,239.79,Audio worker,11.12
+Phase,239.79,Surface callback,2.6
+UHD50,88.46,Audio worker,11.27
+UHD50,88.46,Surface callback,2.78
+UHD50,88.46,Video receiver,67.06
+UHD50,88.46,Bundle receiver,12.03
+UHD50,88.46,MediaCodec loop threads,5.51
+Fast50,89.15,Surface callback,2.96
+Fast50,89.15,Bundle receiver,12.25
+Fast50,89.15,Audio worker,9.92
+Fast50,89.15,MediaCodec loop threads,5.57
+Fast50,89.15,Video receiver,65.65
+Load50,88.89,Surface callback,2.73
+Load50,88.89,Video receiver,66.68
+Load50,88.89,Audio worker,12.06
+Load50,88.89,MediaCodec loop threads,5.76
+Load50,88.89,Bundle receiver,12.44
+Reboot50,88.99,Video receiver,67.42
+Reboot50,88.99,MediaCodec loop threads,5.78
+Reboot50,88.99,Bundle receiver,12.8
+Reboot50,88.99,Audio worker,12.04
+Reboot50,88.99,Surface callback,2.76
+Buffer50,92.58,Video receiver,65.99
+Buffer50,92.58,MediaCodec loop threads,5.55
+Buffer50,92.58,Surface callback,2.82
+Buffer50,92.58,Audio worker,11.82
+Buffer50,92.58,Bundle receiver,11.94

@@ -4,10 +4,12 @@ import android.view.KeyEvent
 import kotlinx.serialization.Serializable
 import kotlin.math.sqrt
 
+private const val DEFAULT_STICK_DEAD_ZONE = 0.08f
+
 /** Settings for hardware input sent to the cloud host. Touch controls have their own settings. */
 @Serializable
 data class PhysicalInputSettings(
-    val stickDeadZone: Float = 0.15f,
+    val stickDeadZone: Float = DEFAULT_STICK_DEAD_ZONE,
     val triggerDeadZone: Float = 0f,
     val stickSensitivity: Float = 1f,
     val invertStickX: Boolean = false,
@@ -19,7 +21,7 @@ data class PhysicalInputSettings(
     val swapWASDAndArrows: Boolean = false,
 ) {
     fun normalized(): PhysicalInputSettings = copy(
-        stickDeadZone = if (stickDeadZone.isFinite()) stickDeadZone.coerceIn(0f, 0.4f) else 0.15f,
+        stickDeadZone = if (stickDeadZone.isFinite()) stickDeadZone.coerceIn(0f, 0.4f) else DEFAULT_STICK_DEAD_ZONE,
         triggerDeadZone = if (triggerDeadZone.isFinite()) triggerDeadZone.coerceIn(0f, 0.4f) else 0f,
         stickSensitivity = if (stickSensitivity.isFinite()) stickSensitivity.coerceIn(0.5f, 2f) else 1f,
     )

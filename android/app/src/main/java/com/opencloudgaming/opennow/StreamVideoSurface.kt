@@ -1,9 +1,11 @@
 package com.opencloudgaming.opennow
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.Choreographer
 import android.widget.FrameLayout
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -63,11 +65,49 @@ internal fun aspectFitStreamSurfaceSize(
 
 internal enum class StreamVideoScale { Fit, Stretch, Crop }
 
+internal fun useFireTvUhdBuffer(
+    fireTv: Boolean, frame: Pair<Int, Int>?, displayWidth: Int, displayHeight: Int,
+    viewWidth: Int, viewHeight: Int,
+): Boolean = fireTv && frame?.first == 3840 && frame.second == 2160 &&
+    displayWidth == 3840 && displayHeight == 2160 &&
+    viewWidth in 1 until displayWidth && viewHeight in 1 until displayHeight &&
+    viewWidth * 9 == viewHeight * 16
+
 /** Owns separate surface producers so MediaCodec and EGL never connect to the same Surface. */
 class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirectSdr: Boolean = false) : FrameLayout(context), VideoSink {
+    private val fireTv = context.packageManager.hasSystemFeature("amazon.hardware.fire_tv")
+    private val tvPacing = useTvSurfacePacing(context)
     private val sdr = if (hdr) null else object : SurfaceViewRenderer(context) {
+        val platformHolder: SurfaceHolder get() = super.getHolder()
+        // WebRTC resets the buffer to layout size on layout, surface creation and frame
+        // changes. While UHD owns sizing, keep every other holder operation unchanged.
+        private val fixedHolder = object : SurfaceHolder by platformHolder {
+            override fun setSizeFromLayout() = Unit
+            override fun setFixedSize(width: Int, height: Int) = Unit
+        }
+        private var uhd = false
+        private var rejected = false
+        override fun getHolder(): SurfaceHolder = if (uhd) fixedHolder else super.getHolder()
+
         override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
             val frame = decodedSize
+            if (fireTv && !rejected) {
+                val mode = display?.mode
+                val requested = useFireTvUhdBuffer(fireTv, frame, mode?.physicalWidth ?: 0,
+                    mode?.physicalHeight ?: 0, width, height)
+                if (requested != uhd) {
+                    try {
+                        if (requested) platformHolder.setFixedSize(3840, 2160)
+                        else platformHolder.setSizeFromLayout()
+                        uhd = requested
+                    } catch (failure: RuntimeException) {
+                        rejected = true
+                        uhd = false
+                        platformHolder.setSizeFromLayout()
+                        android.util.Log.w("OpenNOW", "Fire TV UHD surface rejected", failure)
+                    }
+                }
+            }
             if (stretchToFit && frame != null) {
                 // WebRTC derives its EGL crop from these layout arguments. Give it the full
                 // decoded aspect while the actual SurfaceView spans the destination viewport.
@@ -80,12 +120,15 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     private val direct = if (hdr || preferDirectSdr) SurfaceView(context) else null
     private val surfaces = listOfNotNull(direct, sdr)
     @Volatile private var textureRequired = !preferDirectSdr
+    @Volatile private var textureRequested = false
     @Volatile internal var acceptingFrames = true
         private set
     private var released = false
-    internal val prefersDirectSdr: Boolean get() = !hdr && direct != null && !textureRequired && acceptingFrames
-    private val surfaceView: SurfaceView get() = if (hdr || prefersDirectSdr) direct!! else sdr!!
-    val holder: SurfaceHolder get() = surfaceView.holder
+    private val directActive: Boolean get() = direct != null && !textureRequired
+    internal val prefersDirectSdr: Boolean get() = !hdr && directActive && !textureRequested && acceptingFrames
+    private val surfaceView: SurfaceView get() = if (hdr || directActive) direct!! else sdr!!
+    // Surface callbacks carry the platform holder. Preserve its identity for sink attachment.
+    val holder: SurfaceHolder get() = if (surfaceView === sdr) sdr!!.platformHolder else direct!!.holder
     @Volatile internal var decoderTarget: DecoderSurfaceTarget? = null
         private set
     private var events: RendererCommon.RendererEvents? = null
@@ -115,12 +158,33 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     }
 
     internal fun setRecordingSink(sink: VideoSink?) {
-        if (sink != null) requestTextureOutput("recording needs texture frames")
+        if (sink != null) requireTextureFrames()
         recordingSink = sink
+    }
+
+    // Signal the decoder without removing its native window. The decoder commits
+    // the view switch after release, or the first texture does so on a new view.
+    internal fun requireTextureFrames() {
+        if (!hdr && acceptingFrames && directActive) textureRequested = true
     }
 
     internal fun addSurfaceCallback(callback: SurfaceHolder.Callback) = surfaces.forEach { it.holder.addCallback(callback) }
     internal fun removeSurfaceCallback(callback: SurfaceHolder.Callback) = surfaces.forEach { it.holder.removeCallback(callback) }
+
+    // A fallback belongs to the previous decoder, not the lifetime of the view.
+    // Called on Main before starting a new NVST transport.
+    internal fun restoreDirectForNvst() {
+        if (!acceptingFrames || hdr || direct == null || recordingSink != null) return
+        textureRequested = false
+        if (!textureRequired) return
+        textureRequired = false
+        sdr?.visibility = GONE
+        direct.visibility = VISIBLE
+        if (decoderTarget == null && direct.holder.surface.isValid) {
+            decoderTarget = DecoderSurfaceTarget(direct.holder.surface)
+        }
+        requestLayout()
+    }
 
     internal fun requestTextureOutput(reason: String) {
         if (hdr || !acceptingFrames || textureRequired) return
@@ -129,7 +193,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         decoderTarget = null
         NativeInputDiagnostics.addRetained("surface-fallback", "video output switched to EGL textures reason=$reason")
         post {
-            if (acceptingFrames) {
+            if (acceptingFrames && textureRequired) {
                 direct?.visibility = GONE
                 sdr?.visibility = VISIBLE
                 requestLayout()
@@ -147,7 +211,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         direct?.holder?.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 decoderTarget = when {
-                    !acceptingFrames || (!hdr && !prefersDirectSdr) -> null
+                    !acceptingFrames || (!hdr && !directActive) -> null
                     hdr && StreamHdr.displayProfile(context) == null -> null
                     else -> DecoderSurfaceTarget(holder.surface)
                 }
@@ -202,11 +266,61 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
         } else if (sdr != null) {
             // A renderer may be recreated while an existing decoder has already fallen back.
             // Follow the frame type rather than leaving that new direct surface black.
-            if (prefersDirectSdr) requestTextureOutput("decoder produced texture frames")
+            if (directActive) requestTextureOutput("decoder produced texture frames")
             publishSize(frame.rotatedWidth, frame.rotatedHeight)
             recordingSink?.onFrame(frame)
             sdr.onFrame(frame)
         }
+    }
+
+    // Only Main samples the display. The codec worker reads an immutable pair
+    // without a binder query, main-thread round trip, or per-frame UI callback.
+    private val refreshSampler = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isAttachedToWindow || !acceptingFrames) return
+            val screen = display
+            val target = decoderTarget
+            if (screen != null && target != null) {
+                val hz = screen.refreshRate
+                target.refresh = if (hz in 20f..360f) DisplayRefresh(
+                    frameTimeNanos - screen.appVsyncOffsetNanos,
+                    Math.round(1_000_000_000.0 / hz)
+                ) else null
+            }
+            Choreographer.getInstance().postFrameCallbackDelayed(this, 500)
+        }
+    }
+
+    private fun sampleRefresh() {
+        if (!tvPacing || hdr || direct == null) return
+        val clock = Choreographer.getInstance()
+        clock.removeFrameCallback(refreshSampler)
+        if (isAttachedToWindow && acceptingFrames) clock.postFrameCallback(refreshSampler)
+    }
+
+    private val modeListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) = Unit
+        override fun onDisplayRemoved(id: Int) = Unit
+        override fun onDisplayChanged(id: Int) {
+            if (display?.displayId == id && acceptingFrames) {
+                sdr?.requestLayout()
+                sampleRefresh()
+            }
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        sampleRefresh()
+        if (tvPacing && sdr != null) context.getSystemService(DisplayManager::class.java)
+            ?.registerDisplayListener(modeListener, handler)
+    }
+
+    override fun onDetachedFromWindow() {
+        if (tvPacing && !hdr && direct != null) Choreographer.getInstance().removeFrameCallback(refreshSampler)
+        if (tvPacing && sdr != null) context.getSystemService(DisplayManager::class.java)
+            ?.unregisterDisplayListener(modeListener)
+        super.onDetachedFromWindow()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {

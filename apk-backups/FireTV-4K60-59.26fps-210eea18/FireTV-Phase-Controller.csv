@@ -1,0 +1,37 @@
+Build,Measurement,Samples,Unit,Mean ms,Maximum ms
+Boost,Android dispatch,5589,events,1.8185,
+Boost,Local routing,5589,events,0.242,
+Boost,Android sender queue,5589,events,0.3141,
+Boost,Native queue (all input packets),7363,packets,0.608,14.29
+Boost,Android event to NVST channel,5589,events,3.1284,32.217
+Boost,First event to next DTLS write (proxy),5537,batches,3.5095,
+Short lead fresh,Android dispatch,7238,events,1.651,25.0
+Short lead fresh,Local routing,7238,events,0.1588,9.0
+Short lead fresh,Android sender queue,7238,events,0.2634,8.0
+Short lead fresh,Native queue (all input packets),9399,packets,0.5591,18.63
+Short lead fresh,Android event to NVST channel,7191,events,2.7627,27.329
+Short lead fresh,First event to next DTLS write (proxy),7166,batches,3.1485,
+Hybrid,Android dispatch,7150,events,1.8632,53.0
+Hybrid,Local routing,7150,events,0.1418,6.0
+Hybrid,Android sender queue,7150,events,0.3243,10.0
+Hybrid,Native queue (all input packets),9199,packets,0.6075,24.29
+Hybrid,Android event to NVST channel,7091,events,3.0577,54.14
+Hybrid,First event to next DTLS write (proxy),7036,batches,3.4676,
+Optimized,Android dispatch,8172,events,1.484,26.0
+Optimized,Local routing,8172,events,0.1671,8.0
+Optimized,Android sender queue,8172,events,0.2541,14.0
+Optimized,Native queue (all input packets),10340,packets,0.4161,56.084
+Optimized,Android event to NVST channel,8160,events,2.434,57.135
+Optimized,First event to next DTLS write (proxy),8131,batches,2.738,
+Pacing,Android dispatch,8894,events,1.5935,30.0
+Pacing,Local routing,8894,events,0.1421,11.0
+Pacing,Android sender queue,8894,events,0.2422,6.0
+Pacing,Native queue (all input packets),11249,packets,0.3995,12.597
+Pacing,Android event to NVST channel,8890,events,2.4831,36.802
+Pacing,First event to next DTLS write (proxy),8840,batches,2.8041,
+Phase,Android dispatch,8933,events,1.5683,26.0
+Phase,Local routing,8933,events,0.1694,5.0
+Phase,Android sender queue,8933,events,0.2472,7.0
+Phase,Native queue (all input packets),11347,packets,0.4179,30.278
+Phase,Android event to NVST channel,8934,events,2.5104,31.402
+Phase,First event to next DTLS write (proxy),8910,batches,2.8567,

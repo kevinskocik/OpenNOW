@@ -1,0 +1,71 @@
+Metric,35 Mbps baseline,50 Mbps previous,50 Mbps input fix,50 Mbps load tuning,50 Mbps after reboot,50 Mbps buffering fix
+Seconds,252.611,91.52,92.622,91.619,91.651,90.602
+assembled FPS,60.001,59.998,60.007,59.944,60.0,59.988
+incoming FPS,60.001,59.998,60.007,59.944,60.0,59.988
+accepted FPS,60.001,59.998,60.007,59.944,60.0,59.988
+queued FPS,60.001,59.998,60.007,59.944,60.0,59.988
+output FPS,60.001,59.998,59.997,59.955,60.0,59.999
+decoded FPS,60.001,59.998,59.997,59.955,60.0,59.999
+submitted FPS,60.001,59.998,59.997,59.955,60.0,59.999
+rendered FPS,60.005,60.009,59.986,59.955,58.014,59.988
+displayed FPS,59.261,58.468,58.474,58.143,58.014,59.149
+Submitted frames,15157,5491,5557,5493,5499,5436
+Displayed frames,14970,5351,5416,5327,5317,5359
+Missing after submission,187,140,141,166,182,77
+Missing percent,1.234,2.55,2.537,3.022,3.31,1.416
+Gaps over 25 ms/min,39.428,83.916,84.213,105.436,104.746,47.681
+Gaps over 49 ms/min,0.95,3.278,3.239,2.62,9.82,1.324
+Longest gap ms,66.774,66.732,66.782,66.805,66.716,50.035
+Queue ms,0.159,0.178,0.178,0.184,0.195,0.189
+Codec ms,6.027,6.98,7.083,7.556,30.92,6.667
+Scheduling lead ms,19.852,19.74,19.636,19.737,19.714,19.845
+Ping ms,19.936,20.505,22.609,23.802,20.637,22.844
+Jitter ms,0.293,0.26,0.234,0.252,0.255,0.226
+Received packets/s,3223.18,4556.278,4523.228,4576.759,4587.444,4565.185
+CPU percent,61.136,67.523,68.425,71.321,70.379,62.851
+App CPU percent,27.99,33.578,32.365,33.295,34.054,33.294
+Peak CPU percent,95.199,88.591,94.272,94.78,94.231,84.521
+texture,0,0,0,0,0,0
+starts,0,0,0,0,0,0
+recoveries,0,0,0,0,0,0
+backpressure,0,0,0,0,0,0
+rejected,0,0,0,0,0,0
+keyWait,0,0,0,0,0,0
+discarded,0,0,0,0,0,0
+flushed,0,0,0,0,0,0
+stale,0,0,0,0,0,0
+Target to display ms,12.983,13.141,13.302,13.618,13.366,13.335
+Estimated submission to display ms,32.836,32.882,32.938,33.355,33.079,33.18
+Estimated queue to display ms,39.022,40.04,40.2,41.094,64.194,40.035
+firstPacketGaps/min,20.19,59.0,58.95,70.73,91.65,35.1
+assemblyGaps/min,31.59,66.87,67.37,83.83,119.8,43.05
+arrivalGaps/min,32.54,67.53,68.02,85.79,118.49,44.37
+outputGaps/min,55.1,92.44,84.86,116.57,151.88,68.21
+targetGaps/min,14.01,34.75,39.52,53.05,62.85,19.87
+sharedSlots/min,19.71,47.86,51.18,62.21,89.69,24.5
+vsyncLate/min,58.43,291.74,165.84,355.6,201.64,142.38
+handoffOver4ms/min,1.9,3.93,10.36,7.2,6.55,3.97
+assembly ms,7.904,11.473,11.423,11.765,11.789,11.089
+handoff ms,0.151,0.186,0.186,0.186,0.214,0.157
+Packet deficit,0,0,3,0,0,0
+MediaCodec loop threads % of one core,5.75,5.51,5.57,5.76,5.78,5.55
+Bundle receiver % of one core,12.11,12.03,12.25,12.44,12.8,11.94
+Video receiver % of one core,47.46,67.06,65.65,66.68,67.42,65.99
+Audio worker % of one core,11.12,11.27,9.92,12.06,12.04,11.82
+Surface callback % of one core,2.6,2.78,2.96,2.73,2.76,2.82
+Android dispatch mean ms,1.5683,14.6373,1.6817,1.9453,1.8735,1.6296
+Android dispatch max ms,26.0,43.0,26.0,42.0,28.0,25.0
+Local routing mean ms,0.1694,0.2096,0.1971,0.1514,0.1685,0.1841
+Local routing max ms,5.0,4.0,6.0,5.0,10.0,7.0
+Android sender queue mean ms,0.2472,0.296,0.3141,0.3113,0.331,0.2849
+Android sender queue max ms,7.0,8.0,6.0,6.0,9.0,6.0
+Native queue (all input packets) mean ms,0.4179,0.439,0.4824,0.5682,0.5208,0.4343
+Native queue (all input packets) max ms,30.278,8.452,15.197,15.107,13.42,13.525
+Android event to NVST channel mean ms,2.5104,15.7007,2.8082,3.1116,3.0033,2.6435
+Android event to NVST channel max ms,31.402,45.041,26.275,42.211,29.604,30.444
+First event to next DTLS write (proxy) mean ms,2.8567,16.0533,3.1495,3.489,3.3452,2.9768
+Audio underruns delta,0,0,0,0,0,0
+Audio flushed delta,0,0,0,0,0,0
+Outputs with later input queued (%),0.422,0.947,1.314,2.239,100.0,0.442
+Ethernet receive Mbps,34.99,49.15,48.88,49.41,49.47,49.25
+Events taking >=17ms to JNI (%),0.224,34.618,0.274,0.704,0.372,0.379

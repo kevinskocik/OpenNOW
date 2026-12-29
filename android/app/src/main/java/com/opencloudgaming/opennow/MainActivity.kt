@@ -63,6 +63,10 @@ class MainActivity : ComponentActivity() {
     private var streamDisplayRefreshFps = 60
     private var streamSystemUiEnforcerJob: Job? = null
     private var lastStreamSystemUiInputReapplyMs = 0L
+    private val deferStreamBars by lazy {
+        isTvComparisonBuild(this) && packageManager.hasSystemFeature("amazon.hardware.fire_tv")
+    }
+    private val controllerDispatch = FireTvControllerDispatch()
     private var externalMousePointerCaptureEnabled = false
     private var pendingExternalMousePointerCapture: Runnable? = null
     private var nextExternalMousePointerCaptureRequestMs = 0L
@@ -245,6 +249,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateControllerDispatch()
         mascotActivity.updateResumed(true)
         if (startupDataReady) {
             viewModel.setAndroidPictureInPictureActive(isAndroidPictureInPictureActive())
@@ -265,6 +270,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        controllerDispatch.stop()
         mascotActivity.updateResumed(false)
         super.onPause()
     }
@@ -353,7 +359,10 @@ class MainActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         mascotActivity.onMotion(event)
         val mouseLikePointer = event.isMouseLikePointerEvent()
-        if (streamSystemUiActive && (mouseLikePointer || event.isControllerMotionEvent())) {
+        // Explicit pad sources suffice for immersive UI maintenance. The
+        // input router still validates devices and owns gameplay decisions.
+        if (streamSystemUiActive && (mouseLikePointer ||
+                AndroidControllerInput.hasControllerSource(event.source) || event.isControllerMotionEvent())) {
             enforceStreamSystemUiFromInput()
             if (mouseLikePointer) {
                 requestExternalMousePointerCaptureIfNeeded(event)
@@ -518,12 +527,14 @@ class MainActivity : ComponentActivity() {
                 streamKeepAliveNotifier.cancel()
             }
         }
+        controllerDispatch.stop()
         super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mascotActivity.updateFocused(hasFocus)
+        if (!hasFocus) controllerDispatch.stop()
         // Returning from Recents can restore focus without another onResume callback.
         if (hasFocus && startupDataReady) {
             viewModel.setAndroidPictureInPictureActive(isAndroidPictureInPictureActive())
@@ -564,7 +575,28 @@ class MainActivity : ComponentActivity() {
         val now = SystemClock.uptimeMillis()
         if (now - lastStreamSystemUiInputReapplyMs < STREAM_SYSTEM_UI_INPUT_REAPPLY_MS) return
         lastStreamSystemUiInputReapplyMs = now
+        if (deferStreamBars && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Keep window transactions off the controller event's critical path.
+            // The menu and stream lifecycle still enforce their own transitions.
+            val decor = window.decorView
+            decor.post {
+                if (!streamSystemUiActive || streamPanelExpanded || !decor.isAttachedToWindow) return@post
+                val insets = decor.rootWindowInsets
+                if (insets == null || insets.isVisible(WindowInsets.Type.statusBars()) ||
+                    insets.isVisible(WindowInsets.Type.navigationBars())) applyStreamSystemBars(active = true)
+            }
+            return
+        }
         applyStreamSystemBars(active = true)
+    }
+
+    private fun updateControllerDispatch() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && streamSystemUiActive &&
+            !streamPanelExpanded && deferStreamBars && hasWindowFocus()) {
+            controllerDispatch.start(window.decorView)
+        } else {
+            controllerDispatch.stop()
+        }
     }
 
     private fun applyStreamSystemUi(active: Boolean, force: Boolean = false) {
@@ -574,6 +606,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         streamSystemUiActive = active
+        updateControllerDispatch()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !deferStreamBars) {
+            window.decorView.requestUnbufferedDispatch(
+                if (!active) InputDevice.SOURCE_CLASS_NONE else InputDevice.SOURCE_CLASS_JOYSTICK,
+            )
+        }
         applyStreamKeepAwake(active)
         updateStreamSystemUiEnforcer(active)
 
@@ -698,6 +736,7 @@ class MainActivity : ComponentActivity() {
     internal fun setStreamPanelExpanded(expanded: Boolean) {
         if (streamPanelExpanded == expanded) return
         streamPanelExpanded = expanded
+        updateControllerDispatch()
         applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
         applyStreamSystemBars(streamSystemUiActive)
     }
@@ -712,6 +751,7 @@ class MainActivity : ComponentActivity() {
         streamSystemUiEnforcerJob = lifecycleScope.launch {
             while (streamSystemUiActive) {
                 delay(STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS)
+                if (deferStreamBars) updateControllerDispatch()
                 val navigationBarsVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.navigationBars()) == true
                 } else {
@@ -912,6 +952,7 @@ class MainActivity : ComponentActivity() {
 
     private fun KeyEvent.shouldReapplyStreamSystemUi(): Boolean =
         keyCode == KeyEvent.KEYCODE_MENU ||
+            AndroidControllerInput.hasControllerSource(source) ||
             AndroidControllerInput.isControllerEvent(source, deviceId) ||
             keyCode in KeyEvent.KEYCODE_BUTTON_A..KeyEvent.KEYCODE_BUTTON_MODE
 

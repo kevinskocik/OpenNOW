@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StreamSurfaceDecoderPolicyTest {
+    @Test fun boostPreservesUhdAndOnlyAddsQhd60AtFiftyMbps() {
+        for (cap in listOf(null, 35, 49, 50, 51, 75)) {
+            assertTrue(supportsFireTvBoostProfile(3840, 2160, 60, cap))
+            assertEquals(cap == 50, supportsFireTvBoostProfile(2560, 1440, 60, cap))
+        }
+        assertFalse(supportsFireTvBoostProfile(2560, 1440, 120, 50))
+        assertFalse(supportsFireTvBoostProfile(1920, 1080, 60, 50))
+        assertFalse(supportsFireTvBoostProfile(3440, 1440, 60, 50))
+    }
+
     private val sdr = StreamSettings(colorQuality = ColorQuality.EightBit420,
         videoOutput = StreamVideoOutput.MediaCodecSurface)
 
@@ -78,6 +88,22 @@ class StreamSurfaceDecoderPolicyTest {
         assertEquals(saved.maxBitrateMbps, launch.maxBitrateMbps)
         assertTrue(shouldPreferDirectSdrSurface(launch))
         assertFalse(shouldPreferDirectSdrSurface(launch.copy(videoOutput = StreamVideoOutput.WebRtcTexture)))
+    }
+
+    @Test fun main10IsLimitedToDirectFireTvNvstHevcSdr() {
+        val target = sdr.copy(codec = VideoCodec.H265, experimentalNvst = true, fps = 60,
+            resolution = "2560x1440", colorQuality = ColorQuality.TenBit420)
+        assertEquals(ColorQuality.TenBit420, target.adjustedForDevice(null, true).colorQuality)
+        assertTrue(shouldPreferDirectSdrSurface(target, fireTvMain10 = true))
+        assertFalse(shouldPreferDirectSdrSurface(target))
+        assertEquals(ColorQuality.EightBit420, target.adjustedForDevice(null).colorQuality)
+        for (other in listOf(target.copy(experimentalNvst = false), target.copy(fps = 120),
+            target.copy(browserClientMode = true), target.copy(codec = VideoCodec.H264),
+            target.copy(resolution = "1920x1080"))) {
+            assertFalse(shouldPreferDirectSdrSurface(other, fireTvMain10 = true))
+            assertEquals(ColorQuality.EightBit420, other.adjustedForDevice(null, true).colorQuality)
+        }
+        assertFalse(shouldPreferDirectSdrSurface(target.copy(hdrEnabled = true), fireTvMain10 = true))
     }
 
     @Test fun tenBitSdrKeepsEstablishedColorPath() {

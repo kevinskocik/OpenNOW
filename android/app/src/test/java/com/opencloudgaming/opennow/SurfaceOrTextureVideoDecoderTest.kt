@@ -29,7 +29,7 @@ class SurfaceOrTextureVideoDecoderTest {
         override fun getImplementationName() = name
     }
 
-    private class Fixture {
+    private class Fixture(retry: Boolean = false) {
         val calls = mutableListOf<String>()
         val surface = Decoder("surface", calls)
         val texture = Decoder("texture", calls)
@@ -37,9 +37,49 @@ class SurfaceOrTextureVideoDecoderTest {
         var failure: String? = null
         val settings = VideoDecoder.Settings(4, 1920, 1080)
         val callback = VideoDecoder.Callback { _, _, _ -> }
-        val decoder = SurfaceOrTextureVideoDecoder(surface, texture, { preferred }, { failure }, { calls += "request:$it" })
+        val decoder = SurfaceOrTextureVideoDecoder(surface, texture, { preferred }, { failure }, { calls += "request:$it" },
+            if (retry) { reason -> calls += "retry:$reason"; failure = null } else null)
         fun init() = decoder.initDecode(settings, callback)
         fun decode() = decoder.decode(null, null)
+    }
+
+    @Test fun nvstRestartsDirectOnceAndRequestsFreshKeyframe() {
+        val f = Fixture(retry = true)
+        f.init()
+        f.failure = "codec callback"
+        assertFalse(nvstDecodeAccepted(f.decode()))
+        assertEquals(listOf("surface.init", "surface.release", "retry:codec callback", "surface.init"), f.calls)
+        assertSame(f.settings, f.surface.lastSettings)
+        assertSame(f.callback, f.surface.lastCallback)
+        assertEquals(VideoCodecStatus.OK, f.decode())
+        assertEquals("surface", f.decoder.implementationName)
+        f.failure = "second error"
+        assertEquals(VideoCodecStatus.OK, f.decode())
+        assertEquals("texture", f.decoder.implementationName)
+        assertEquals(1, f.calls.count { it.startsWith("retry:") })
+    }
+
+    @Test fun nvstRecoveryNeverReplaysBorrowedInputOrOverridesFeatureRequests() {
+        val f = Fixture(retry = true)
+        f.init()
+        f.surface.afterDecode = { f.failure = "configure" }
+        assertEquals(VideoCodecStatus.NO_OUTPUT, f.decode())
+        assertEquals(1, f.calls.count { it.endsWith(".decode") })
+        val feature = Fixture(retry = true)
+        feature.init()
+        feature.preferred = false
+        feature.decode()
+        assertEquals("texture", feature.decoder.implementationName)
+        assertFalse(feature.calls.any { it.startsWith("retry:") })
+    }
+
+    @Test fun nvstDoesNotRestartAfterReleaseTimeout() {
+        val f = Fixture(retry = true)
+        f.init()
+        f.surface.releasing = VideoCodecStatus.TIMEOUT
+        f.failure = "stalled"
+        assertEquals(VideoCodecStatus.TIMEOUT, f.decode())
+        assertEquals(listOf("surface.init", "surface.release"), f.calls)
     }
 
     @Test fun healthySurfaceDoesNotStartTextureDecoder() {
@@ -59,7 +99,7 @@ class SurfaceOrTextureVideoDecoderTest {
         f.preferred = true
         assertEquals(VideoCodecStatus.OK, f.decode())
         f.decoder.release()
-        assertEquals(listOf("surface.init", "request:texture frames requested", "surface.release",
+        assertEquals(listOf("surface.init", "surface.release", "request:texture frames requested",
             "texture.init", "texture.decode", "texture.decode", "texture.release"), f.calls)
         assertSame(f.settings, f.texture.lastSettings)
         assertSame(f.callback, f.texture.lastCallback)
@@ -69,7 +109,7 @@ class SurfaceOrTextureVideoDecoderTest {
         val f = Fixture()
         f.surface.initialization = VideoCodecStatus.ERROR
         assertEquals(VideoCodecStatus.OK, f.init())
-        assertEquals(listOf("surface.init", "request:surface initialization failed", "surface.release", "texture.init"), f.calls)
+        assertEquals(listOf("surface.init", "surface.release", "request:surface initialization failed", "texture.init"), f.calls)
     }
 
     @Test fun asynchronousCodecFailureFallsBackBeforeNextFrame() {
@@ -77,7 +117,7 @@ class SurfaceOrTextureVideoDecoderTest {
         f.init()
         f.failure = "codec callback"
         assertEquals(VideoCodecStatus.OK, f.decode())
-        assertEquals(listOf("surface.init", "request:codec callback", "surface.release", "texture.init", "texture.decode"), f.calls)
+        assertEquals(listOf("surface.init", "surface.release", "request:codec callback", "texture.init", "texture.decode"), f.calls)
     }
 
     @Test fun configurationFailureRetriesCurrentFrameOnTextureDecoder() {
@@ -86,8 +126,8 @@ class SurfaceOrTextureVideoDecoderTest {
         f.surface.decoding = VideoCodecStatus.ERROR
         f.surface.afterDecode = { f.failure = "unsupported size/rate/profile" }
         assertEquals(VideoCodecStatus.OK, f.decode())
-        assertEquals(listOf("surface.init", "surface.decode", "request:unsupported size/rate/profile",
-            "surface.release", "texture.init", "texture.decode"), f.calls)
+        assertEquals(listOf("surface.init", "surface.decode", "surface.release",
+            "request:unsupported size/rate/profile", "texture.init", "texture.decode"), f.calls)
     }
 
     @Test fun keyframeRecoveryOrMissingSurfaceDoesNotPermanentlyDisableDirectOutput() {
@@ -107,7 +147,7 @@ class SurfaceOrTextureVideoDecoderTest {
         f.preferred = false
         assertEquals(VideoCodecStatus.TIMEOUT, f.decode())
         assertEquals(VideoCodecStatus.UNINITIALIZED, f.decode())
-        assertFalse(f.calls.any { it.startsWith("texture") })
+        assertEquals(listOf("surface.init", "surface.release"), f.calls)
     }
 
     @Test fun failedTextureInitializationIsReleasedAndCannotDecode() {

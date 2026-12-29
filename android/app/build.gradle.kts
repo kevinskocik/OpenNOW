@@ -10,7 +10,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val fireTvTest = providers.gradleProperty("fireTvTest").orNull == "true"
 androidComponents.onVariants { variant ->
+    if (fireTvTest && variant.buildType == "debug") {
+        // Fire OS can retain the previous launcher artwork on same-version updates.
+        variant.outputs.forEach { it.versionCode.set(247) }
+    }
     variant.instrumentation.transformClassesWith(
         WebRtcAudioGuardFactory::class.java,
         InstrumentationScope.ALL,
@@ -52,6 +57,8 @@ android {
 
     defaultConfig {
         applicationId = "com.opencloudgaming.opennow"
+        manifestPlaceholders["launcherLabel"] = "@string/app_name"
+        manifestPlaceholders["launcherIcon"] = "@drawable/opennow_launcher"
         minSdk = 24
         // Android 17
         // target changes are audited; LAN access is permission-gated at its feature boundary.
@@ -74,6 +81,11 @@ android {
 
     buildTypes {
         debug {
+            if (fireTvTest) {
+                applicationIdSuffix = ".firetvtest"
+                manifestPlaceholders["launcherLabel"] = "OpenNOW 4K Test"
+                manifestPlaceholders["launcherIcon"] = "@drawable/opennow_banner"
+            }
             isMinifyEnabled = false
             val appId = if (liveAdsInDebug) liveAdMobAppId else "ca-app-pub-3940256099942544~3347511713"
             val topCatalogUnit = if (liveAdsInDebug) liveCatalogTopAdUnit else testCatalogAdUnit
@@ -109,6 +121,7 @@ android {
                 manifest.srcFile("src/$distributionSource/AndroidManifest.xml")
                 kotlin.directories.add("src/$distributionSource/java")
                 assets.directories.add("src/$distributionSource/assets")
+                res.directories.add("src/$distributionSource/res")
             }
         }
         if (!buildingPlayReleaseBundle) {

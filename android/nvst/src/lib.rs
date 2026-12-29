@@ -1,5 +1,7 @@
 //! Android owns presentation and the allocated CloudMatch session. This adapter owns only an attachment.
 mod audio_worker;
+mod arrival;
+mod playback;
 mod microphone;
 mod nvst_rtsp;
 
@@ -75,6 +77,20 @@ pub extern "system" fn Java_com_opencloudgaming_opennow_NvstBridge_input(
     bytes: JByteArray,
     partial: jboolean,
 ) -> jboolean {
+    queue_android_input(env, id, bytes, partial, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_opencloudgaming_opennow_NvstBridge_inputTimed(
+    env: JNIEnv, _: JObject, id: jlong, bytes: JByteArray, partial: jboolean, age_ms: jlong,
+) -> jboolean {
+    // Transfer an elapsed duration. Android uptime and Instant need no shared epoch.
+    let event = (0..=60_000).contains(&age_ms)
+        .then(|| Instant::now().checked_sub(Duration::from_millis(age_ms as u64))).flatten();
+    queue_android_input(env, id, bytes, partial, event)
+}
+
+fn queue_android_input(env: JNIEnv, id: jlong, bytes: JByteArray, partial: jboolean, event: Option<Instant>) -> jboolean {
     let Some(state) = attachment(id) else {
         return 0;
     };
@@ -85,7 +101,7 @@ pub extern "system" fn Java_com_opencloudgaming_opennow_NvstBridge_input(
         return 0;
     };
     let control = state.control.lock().unwrap().clone();
-    control.is_some_and(|c| c.queue_input(bytes, partial != 0).is_ok()) as jboolean
+    control.is_some_and(|c| c.queue_timed_input(bytes, partial != 0, event).is_ok()) as jboolean
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_opencloudgaming_opennow_NvstBridge_microphoneEnabled(
@@ -184,12 +200,22 @@ fn deliver_frame(
     callback: &JObject,
     frame: &EncodedMediaFrame,
 ) -> Result<bool, String> {
+    deliver_payload(env, callback, frame, &frame.codec, &frame.payload)
+}
+
+fn deliver_payload(
+    env: &mut JNIEnv,
+    callback: &JObject,
+    frame: &EncodedMediaFrame,
+    codec: &str,
+    payload: &[u8],
+) -> Result<bool, String> {
     env.with_local_frame(8, |env| -> jni::errors::Result<bool> {
-        let codec = env.new_string(&frame.codec)?;
-        // The Arc stays alive through this synchronous call. Java consumes the borrowed
+        let codec = env.new_string(codec)?;
+        // The payload stays alive through this synchronous call. Java consumes the borrowed
         // buffer before returning or retains its own copy for asynchronous video decode.
         let bytes = unsafe {
-            env.new_direct_byte_buffer(frame.payload.as_ptr() as *mut u8, frame.payload.len())?
+            env.new_direct_byte_buffer(payload.as_ptr() as *mut u8, payload.len())?
         };
         env.call_method(
             callback,
@@ -271,13 +297,22 @@ fn run(
     let audio_callback = env
         .new_global_ref(callback)
         .map_err(|error| error.to_string())?;
+    let optimize = env.call_method(callback, "useFireTvFastPath", "()Z", &[])
+        .and_then(|v| v.z()).map_err(|e| e.to_string())?;
     let audio_worker = audio_worker::AudioWorker::start(move |work| {
         let mut env = vm
             .attach_current_thread()
             .map_err(|error| error.to_string())?;
+        let mut playback = optimize.then(playback::Playback::new).and_then(Result::ok);
         let result = work.run(|frame| {
             if let Some(frame) = frame {
-                deliver_frame(&mut env, audio_callback.as_obj(), &frame)?;
+                if let Some(pcm) = playback.as_mut().and_then(|p| p.decode(&frame.payload)) {
+                    deliver_payload(&mut env, audio_callback.as_obj(), &frame, "pcm16", pcm)?;
+                } else {
+                    // Stay on the Android decoder for this attachment after a failure.
+                    playback = None;
+                    deliver_frame(&mut env, audio_callback.as_obj(), &frame)?;
+                }
             } else {
                 env.call_method(audio_callback.as_obj(), "onNativeAudioTick", "()V", &[])
                     .map_err(|error| error.to_string())?;
@@ -355,6 +390,9 @@ fn run(
     let mut last_stats = Instant::now();
     let mut round_trip_ms = None;
     let mut duplicate_stun_responses = 0;
+    let mut video_backpressure = 0_u64;
+    let mut recoveries = 0_u64;
+    let mut arrival = arrival::Arrival::default();
     while !state.stopped.load(Ordering::Acquire) {
         audio_worker.check()?;
         for notification in pending_events.drain(..).chain(events.try_iter()).take(128) {
@@ -389,12 +427,24 @@ fn run(
                 NvstReceiveEvent::RecoveryNeeded(nvst::NvstRecovery::Timeout { .. }) => {
                     return Err("NVST media timed out; cloud session retained".into());
                 }
-                NvstReceiveEvent::RecoveryNeeded(_) => feedback.request_keyframe(),
+                NvstReceiveEvent::RecoveryNeeded(_) => {
+                    recoveries += 1;
+                    feedback.request_keyframe();
+                }
+                NvstReceiveEvent::Dropped(NvstDropReason::MediaConsumerBackpressured) => {
+                    video_backpressure += 1;
+                }
                 _ => {}
             }
         }
         match media.recv_timeout(Duration::from_millis(10)) {
             Ok(frame) => {
+                if optimize && let Some(index) = frame.frame_index {
+                    let dequeued = Instant::now();
+                    if let Some((first, ready)) = feedback.frame_arrival_times(index) {
+                        arrival.observe(first, ready, dequeued);
+                    }
+                }
                 let accepted = deliver_frame(env, callback, &frame)?;
                 if let Some(index) = frame.frame_index {
                     if accepted {
@@ -415,10 +465,16 @@ fn run(
                 .network_metrics()
                 .map(|(jitter, loss)| format!("{jitter},{loss}"))
                 .unwrap_or_else(|| ",".into());
-            let detail = format!(
-                "{metrics},{},{duplicate_stun_responses}",
+            // Append counters to preserve the original four network fields.
+            let (expected, received, assembled) = feedback.video_pipeline_counts();
+            let mut detail = format!(
+                "{metrics},{},{duplicate_stun_responses},{expected},{received},{assembled},{video_backpressure},{recoveries}",
                 round_trip_ms.map(|rtt| rtt.to_string()).unwrap_or_default()
             );
+            if optimize {
+                detail.push(',');
+                detail.push_str(&arrival.counters());
+            }
             event(env, callback, "network", &detail).map_err(|e| e.to_string())?;
             last_stats = Instant::now();
         }

@@ -1,0 +1,6 @@
+build,events,ms17orMore,percent,maxDispatchMs,maxPreNativeMs,rejected,nativeReports,nativeReportsAboveRefresh
+Boost,5589,24,0.429,31,32,0,93,29
+Short lead,7238,22,0.304,25,26,0,107,25
+Hybrid,7150,31,0.434,53,54,0,108,31
+Pacing,8894,18,0.202,30,30,0,121,24
+Phase,8933,20,0.224,26,26,0,122,28

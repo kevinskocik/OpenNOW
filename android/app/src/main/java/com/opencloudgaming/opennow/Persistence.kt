@@ -25,6 +25,7 @@ private const val STORE_NAME = "opennow_native"
 private const val CATALOG_CACHE_STORE_NAME = "opennow_catalog_cache"
 private const val SECURE_STORE_NAME = "opennow_auth_secure"
 private const val KEY_SETTINGS = "settings"
+private const val KEY_FIRE_TV_4K_DEFAULTS = "fire_tv_4k_defaults_v1"
 private const val KEY_SPACE_UI_ENABLE_CONFIRMED = "space_ui_enable_confirmed"
 private const val KEY_AUTH = "auth"
 private const val KEY_DEVICE_ID = "gfn_device_id"
@@ -430,6 +431,7 @@ internal fun loadAndroidSettings(
 }
 
 class SettingsStore(context: Context) {
+    private val fireTvTest = isTvComparisonBuild(context)
     private val androidTvProfile = isAndroidTvProfile(context)
     private val gamingHandheld = isGamingHandheldDevice()
     private val prefs = ExternalPrefs.get(context, STORE_NAME)
@@ -471,9 +473,16 @@ class SettingsStore(context: Context) {
         val raw = prefs.getString(KEY_SETTINGS, null)
         // Persist the selected first-install profile or an existing-settings migration. The
         // regular writer skips the initial StateFlow value, so it cannot save these for us.
-        return loadAndroidSettings(raw, BuildConfig.PLAY_STORE_RELEASE, androidTvProfile, gamingHandheld) { initialOrMigrated ->
-            prefs.edit().putString(KEY_SETTINGS, OpenNowJson.encodeToString(initialOrMigrated)).apply()
+        val applyProfile = fireTvTest && (raw == null || prefs.getString(KEY_FIRE_TV_4K_DEFAULTS, null) == null)
+        val loaded = loadAndroidSettings(raw, BuildConfig.PLAY_STORE_RELEASE, androidTvProfile, gamingHandheld) { initialOrMigrated ->
+            if (!applyProfile) prefs.edit().putString(KEY_SETTINGS, OpenNowJson.encodeToString(initialOrMigrated)).apply()
         }
+        if (!applyProfile) return loaded
+        val initial = loaded.withFireTv4kDefaults()
+        // Save the marker with the profile so later user changes survive restarts.
+        prefs.edit().putString(KEY_SETTINGS, OpenNowJson.encodeToString(initial))
+            .putString(KEY_FIRE_TV_4K_DEFAULTS, "true").apply()
+        return initial
     }
 
     fun update(transform: (AppSettings) -> AppSettings) {
@@ -497,7 +506,8 @@ class SettingsStore(context: Context) {
     }
 
     fun reset() {
-        replace(firstInstallSettings(BuildConfig.PLAY_STORE_RELEASE, androidTvProfile, gamingHandheld))
+        val initial = firstInstallSettings(BuildConfig.PLAY_STORE_RELEASE, androidTvProfile, gamingHandheld)
+        replace(if (fireTvTest) initial.withFireTv4kDefaults() else initial)
     }
 }
 

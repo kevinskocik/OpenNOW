@@ -22,3 +22,6 @@ target_link_libraries(
     ${mediandk-lib}
     ${dl-lib}
 )
+
+target_sources(opennow_native PRIVATE fire_tv_audio.cpp)
+set_source_files_properties(fire_tv_audio.cpp PROPERTIES COMPILE_DEFINITIONS __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__)

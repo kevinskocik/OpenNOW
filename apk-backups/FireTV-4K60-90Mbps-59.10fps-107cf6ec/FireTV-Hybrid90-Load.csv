@@ -1,0 +1,7 @@
+build,ethAtLeast75Mbps,seconds,fps,incoming,latePct
+Reserve,True,176.2,58.809,59.916,3.52
+Reserve,False,5.0,58.977,60.168,1.97
+MMAP,True,171.2,58.573,59.911,7.97
+MMAP,False,10.1,58.069,59.855,5.96
+Hybrid90,True,156.1,59.053,59.988,4.37
+Hybrid90,False,25.2,59.376,60.011,2.38

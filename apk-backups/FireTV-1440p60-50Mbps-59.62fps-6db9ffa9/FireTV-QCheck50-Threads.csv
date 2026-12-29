@@ -1,0 +1,61 @@
+build,seconds,component,percentOfOneCore
+Phase,239.79,Audio worker,11.12
+Phase,239.79,MediaCodec loop threads,5.75
+Phase,239.79,Video receiver,47.46
+Phase,239.79,Surface callback,2.6
+Phase,239.79,Bundle receiver,12.11
+UHD50,88.46,Bundle receiver,12.03
+UHD50,88.46,Surface callback,2.78
+UHD50,88.46,MediaCodec loop threads,5.51
+UHD50,88.46,Audio worker,11.27
+UHD50,88.46,Video receiver,67.06
+Fast50,89.15,Bundle receiver,12.25
+Fast50,89.15,Surface callback,2.96
+Fast50,89.15,Audio worker,9.92
+Fast50,89.15,Video receiver,65.65
+Fast50,89.15,MediaCodec loop threads,5.57
+Load50,88.89,Bundle receiver,12.44
+Load50,88.89,MediaCodec loop threads,5.76
+Load50,88.89,Audio worker,12.06
+Load50,88.89,Surface callback,2.73
+Load50,88.89,Video receiver,66.68
+Reboot50,88.99,Audio worker,12.04
+Reboot50,88.99,MediaCodec loop threads,5.78
+Reboot50,88.99,Video receiver,67.42
+Reboot50,88.99,Surface callback,2.76
+Reboot50,88.99,Bundle receiver,12.8
+Buffer50,92.58,Surface callback,2.82
+Buffer50,92.58,Bundle receiver,11.94
+Buffer50,92.58,Audio worker,11.82
+Buffer50,92.58,Video receiver,65.99
+Buffer50,92.58,MediaCodec loop threads,5.55
+Cold50,92.59,Video receiver,65.63
+Cold50,92.59,MediaCodec loop threads,5.56
+Cold50,92.59,Bundle receiver,12.18
+Cold50,92.59,Surface callback,2.79
+Cold50,92.59,Audio worker,11.35
+Stall50,92.49,MediaCodec loop threads,5.54
+Stall50,92.49,Audio worker,11.09
+Stall50,92.49,Bundle receiver,12.06
+Stall50,92.49,Video receiver,64.74
+Stall50,92.49,Surface callback,2.62
+Hybrid50,92.76,Video receiver,67.17
+Hybrid50,92.76,Bundle receiver,12.35
+Hybrid50,92.76,Audio worker,11.46
+Hybrid50,92.76,MediaCodec loop threads,5.72
+Hybrid50,92.76,Surface callback,2.66
+QhdHy50,92.44,Audio worker,11.02
+QhdHy50,92.44,MediaCodec loop threads,5.34
+QhdHy50,92.44,Bundle receiver,12.22
+QhdHy50,92.44,Video receiver,65.51
+QhdHy50,92.44,Surface callback,2.51
+QBoost50,92.53,Video receiver,64.76
+QBoost50,92.53,Bundle receiver,12.15
+QBoost50,92.53,Surface callback,2.77
+QBoost50,92.53,Audio worker,11.33
+QBoost50,92.53,MediaCodec loop threads,5.49
+QCheck50,92.41,Video receiver,60.39
+QCheck50,92.41,Bundle receiver,12.12
+QCheck50,92.41,MediaCodec loop threads,5.36
+QCheck50,92.41,Audio worker,11.1
+QCheck50,92.41,Surface callback,2.69

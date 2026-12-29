@@ -1,0 +1,3 @@
+<resources>
+    <item name="opennow_launcher" type="drawable">@drawable/opennow_icon</item>
+</resources>

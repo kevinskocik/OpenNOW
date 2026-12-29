@@ -7,6 +7,19 @@ import org.junit.Test
 
 class StreamResolutionTest {
     @Test
+    fun fireTvUhdRequiresFullResolutionStreamAndOutputWithUpscaledLayout() {
+        val uhd = 3840 to 2160
+        assertTrue(useFireTvUhdBuffer(true, uhd, 3840, 2160, 1920, 1080))
+        assertTrue(useFireTvUhdBuffer(true, uhd, 3840, 2160, 1280, 720))
+        assertFalse(useFireTvUhdBuffer(false, uhd, 3840, 2160, 1920, 1080))
+        assertFalse(useFireTvUhdBuffer(true, null, 3840, 2160, 1920, 1080))
+        assertFalse(useFireTvUhdBuffer(true, 1920 to 1080, 3840, 2160, 1920, 1080))
+        assertFalse(useFireTvUhdBuffer(true, uhd, 1920, 1080, 1920, 1080))
+        assertFalse(useFireTvUhdBuffer(true, uhd, 3840, 2160, 3840, 2160))
+        assertFalse(useFireTvUhdBuffer(true, uhd, 3840, 2160, 1440, 1080))
+    }
+
+    @Test
     fun androidTvResolutionMenuListsEveryAspectAndResolution() {
         assertEquals(
             listOf("1280x720", "1366x768", "1600x900", "1920x1080", "2560x1440", "3840x2160", "5120x2880"),

@@ -8,12 +8,13 @@ package com.opencloudgaming.opennow
  * changes to those controls must be sent immediately so a quick tap cannot be coalesced away.
  */
 internal class GamepadStateBurstLimiter(
-    private val minimumIntervalMs: Long,
+    private val minimumIntervalMs: Long = 4L, // 250 Hz for sustained motion.
 ) {
     init {
         require(minimumIntervalMs > 0L)
     }
 
+    private var intervalMs = minimumIntervalMs
     private var lastSentAtMs: Long? = null
     private var pendingControllerId: Int? = null
     private val motionControlsByController = mutableMapOf<Int, Long>()
@@ -26,15 +27,17 @@ internal class GamepadStateBurstLimiter(
         leftTrigger: Int = 0,
         rightTrigger: Int = 0,
         neutralSticks: Int? = null,
+        fastMotion: Boolean = false,
     ): Int? {
+        intervalMs = if (fastMotion) minOf(2L, minimumIntervalMs) else minimumIntervalMs
         val controls = (hatButtons.toLong() shl 16) or
             ((leftTrigger.toLong() and 0xff) shl 8) or (rightTrigger.toLong() and 0xff)
         val controlsChanged = controls != (motionControlsByController.put(controllerId, controls) ?: 0L)
         val previousNeutralSticks = neutralSticks?.let { neutralSticksByController.put(controllerId, it) }
-        val stickReleased = neutralSticks != null && previousNeutralSticks != null &&
-            (neutralSticks and previousNeutralSticks.inv()) != 0
+        val stickTransition = neutralSticks != null && previousNeutralSticks != null &&
+            neutralSticks != previousNeutralSticks
         val lastSent = lastSentAtMs
-        if (controlsChanged || stickReleased || lastSent == null || nowMs - lastSent >= minimumIntervalMs) {
+        if (controlsChanged || stickTransition || lastSent == null || nowMs - lastSent >= intervalMs) {
             pendingControllerId = null
             lastSentAtMs = nowMs
             return controllerId
@@ -46,7 +49,7 @@ internal class GamepadStateBurstLimiter(
     fun delayUntilFlushMs(nowMs: Long): Long? {
         if (pendingControllerId == null) return null
         val lastSent = lastSentAtMs ?: return 0L
-        return (minimumIntervalMs - (nowMs - lastSent)).coerceAtLeast(0L)
+        return (intervalMs - (nowMs - lastSent)).coerceAtLeast(0L)
     }
 
     fun flush(nowMs: Long): Int? {

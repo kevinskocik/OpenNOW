@@ -821,6 +821,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun startDiagnosticSnapshotPersistence() {
+        val deferReports = android.os.Build.MODEL == "AFTKRT" && isTvComparisonBuild(openNowApplication)
         if (partners.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) {
             openNowApplication.awaitDiagnosticsReady()
             latestPartnerFailure.collect { failure ->
@@ -835,6 +836,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 .map(::hasStreamDiagnosticActivity)
                 .distinctUntilChanged()
                 .collectLatest { streamActive ->
+                    // Keep the independent two-second crash checkpoint and live counters.
+                    // Save and compress the full history when the stream returns to idle.
+                    if (streamActive && deferReports) return@collectLatest
                     persistCurrentDiagnosticSnapshot()
                     val intervalMs = if (streamActive) {
                         ACTIVE_DIAGNOSTIC_SNAPSHOT_INTERVAL_MS
@@ -3315,7 +3319,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             awaitDeviceCapabilityProbe()
             val requestedSettings = streamSettingsOverride ?: streamSettingsBeforeDeviceAdjustment()
-            var settings = requestedSettings.adjustedForDevice(state.value.codecReport).validatedForHdrLaunch()
+            var settings = requestedSettings.adjustedForDevice(state.value.codecReport, fireTvMain10Device(openNowApplication)).validatedForHdrLaunch()
             prepareSessionReport(
                 gameTitle = game.title,
                 selectedSettings = state.value.settings.stream,
@@ -3934,7 +3938,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 recordDebugEvent("queue", "Resume ignored without an auth session")
                 return@launch
             }
-            val settings = streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport)
+            val settings = streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport, fireTvMain10Device(openNowApplication))
             val baseUrl = effectiveStreamingBaseUrl(auth)
             val cachedActive = state.value.activeSession
             val returnPage = state.value.page.takeUnless { it == AppPage.Stream } ?: state.value.streamReturnPage ?: AppPage.Home
@@ -4131,7 +4135,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun effectiveStreamSettings(): StreamSettings {
-        return streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport)
+        return streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport, fireTvMain10Device(openNowApplication))
             .withHdrDeviceSupport(getApplication())
     }
 

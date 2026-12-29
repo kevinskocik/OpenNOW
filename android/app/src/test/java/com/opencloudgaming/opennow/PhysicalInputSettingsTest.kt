@@ -7,10 +7,11 @@ import org.junit.Test
 
 class PhysicalInputSettingsTest {
     @Test
-    fun `default profile preserves the existing physical controller behavior`() {
+    fun `default profile responds above eight percent and preserves full range`() {
         val profile = PhysicalInputSettings()
-        assertEquals(0.15f, profile.stickDeadZone, 0f)
-        assertEquals(0f, profile.stickScale(0.1f, 0f), 0f)
+        assertEquals(0.08f, profile.stickDeadZone, 0f)
+        assertEquals(0f, profile.stickScale(0.08f, 0f), 0f)
+        assertEquals(0.02f / 0.92f, profile.stickScale(0.1f, 0f) * 0.1f, 0.0001f)
         assertEquals(1f, profile.stickScale(1f, 0f), 0f)
         assertEquals(GamepadButtonMapping.A, profile.buttonMask(GamepadButtonMapping.A))
         assertEquals(KeyEvent.KEYCODE_W, profile.keyboardKeyCode(KeyEvent.KEYCODE_W))
@@ -65,7 +66,7 @@ class PhysicalInputSettingsTest {
 
     @Test
     fun `persisted settings normalize invalid dead zones`() {
-        assertEquals(0.15f, PhysicalInputSettings(stickDeadZone = Float.NaN).normalized().stickDeadZone, 0f)
+        assertEquals(0.08f, PhysicalInputSettings(stickDeadZone = Float.NaN).normalized().stickDeadZone, 0f)
         assertEquals(0.4f, PhysicalInputSettings(stickDeadZone = 5f).normalized().stickDeadZone, 0f)
         assertEquals(0f, PhysicalInputSettings(triggerDeadZone = Float.POSITIVE_INFINITY).normalized().triggerDeadZone, 0f)
         assertEquals(2f, PhysicalInputSettings(stickSensitivity = 5f).normalized().stickSensitivity, 0f)

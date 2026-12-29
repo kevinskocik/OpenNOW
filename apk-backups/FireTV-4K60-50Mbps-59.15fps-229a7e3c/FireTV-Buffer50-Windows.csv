@@ -1,0 +1,31 @@
+build,intervals,seconds,fps,missing,sharedSlots,arrivalGaps,codecGaps,scheduledGaps,meanDecoderMs
+Boost,all,216.39,59.269,159,105,233,315,71,6.345
+Boost,no arrival gaps,79.52,59.794,20,22,0,53,9,6.013
+Boost,1-2 arrival gaps,108.68,59.062,99,49,139,170,42,6.327
+Boost,3+ arrival gaps,28.18,58.583,40,34,94,92,20,7.35
+Boost,shared slots,77.49,58.488,125,105,115,134,64,6.835
+Boost,no shared slots,138.9,59.704,34,0,118,181,7,6.071
+Short lead,all,217.34,59.11,195,111,191,272,83,6.325
+Short lead,no arrival gaps,113.71,59.421,74,37,0,57,22,6.089
+Short lead,1-2 arrival gaps,83.49,59.131,66,33,111,138,27,6.325
+Short lead,3+ arrival gaps,20.13,57.267,55,41,80,77,34,7.66
+Short lead,shared slots,73.45,57.961,151,111,101,120,73,6.635
+Short lead,no shared slots,143.9,59.696,44,0,90,152,10,6.166
+Hybrid,all,219.42,59.065,205,150,257,357,91,6.792
+Hybrid,no arrival gaps,88.55,59.695,30,25,0,54,12,6.338
+Hybrid,1-2 arrival gaps,103.67,59.205,84,55,141,184,38,6.799
+Hybrid,3+ arrival gaps,27.2,56.476,91,70,116,119,41,8.25
+Hybrid,shared slots,81.54,58.018,178,150,148,182,81,7.475
+Hybrid,no shared slots,137.88,59.683,27,0,109,175,10,6.387
+Phase,all,252.61,59.261,187,83,137,232,59,6.027
+Phase,no arrival gaps,165.04,59.372,112,42,0,75,28,5.905
+Phase,1-2 arrival gaps,74.5,59.219,58,27,92,115,17,6.146
+Phase,3+ arrival gaps,13.06,58.102,17,14,45,42,14,6.903
+Phase,shared slots,67.43,58.475,114,83,50,60,42,6.152
+Phase,no shared slots,185.18,59.547,73,0,87,172,17,5.981
+Buffer50,all,90.6,59.149,77,37,67,103,30,6.667
+Buffer50,no arrival gaps,41.29,59.26,28,13,0,21,8,6.577
+Buffer50,1-2 arrival gaps,45.29,59.196,38,18,55,70,16,6.693
+Buffer50,3+ arrival gaps,4.02,57.476,11,6,12,12,6,7.286
+Buffer50,shared slots,30.21,58.297,56,37,30,34,27,6.909
+Buffer50,no shared slots,60.39,59.575,21,0,37,69,3,6.545

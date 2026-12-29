@@ -281,7 +281,13 @@ object NativeInputDiagnostics {
 
     fun addRetained(key: String, message: String) {
         synchronized(this) { buffer.addRetained(key, message) }
-        if (BuildConfig.DEBUG) logWriter.offer(message)
+        if (BuildConfig.DEBUG) {
+            when (key) {
+                "surface-decoder", "surface-decoder-error", "surface-fallback",
+                "nvst.surface-retry", "nvst.surface-resync", "nvst.surface-restart" -> Log.i("OpenNOWVideo", message)
+                else -> logWriter.offer(message)
+            }
+        }
     }
 
     @Synchronized

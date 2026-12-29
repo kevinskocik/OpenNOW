@@ -4,6 +4,10 @@ use aes::{Aes128, Aes256};
 use ctr::{Ctr32BE, CtrCore};
 use ghash::{GHash, universal_hash::UniversalHash};
 
+#[cfg(any(test, all(target_os = "android", target_arch = "arm")))]
+#[path = "nvst_video_aead.rs"]
+mod video_aead;
+
 enum ExpandedAes {
     Aes128(Aes128),
     Aes256(Aes256),
@@ -12,6 +16,8 @@ enum ExpandedAes {
 pub(super) struct GcmKey {
     aes: ExpandedAes,
     hash: GHash,
+    #[cfg(any(test, all(target_os = "android", target_arch = "arm")))]
+    pub(super) video: Option<video_aead::VideoAead>,
 }
 
 // Keep per-packet counters on the stack rather than allocating a Box for every RTP packet.
@@ -30,6 +36,14 @@ impl GcmCtr {
 }
 
 impl GcmKey {
+    pub(super) fn for_video(key: &[u8], _tag_len: usize) -> Self {
+        Self {
+            #[cfg(any(test, all(target_os = "android", target_arch = "arm")))]
+            video: video_aead::VideoAead::new(key, _tag_len),
+            ..Self::new(key)
+        }
+    }
+
     pub(super) fn new(key: &[u8]) -> Self {
         let mut hash_key = [0_u8; 16];
         let aes = match key.len() {
@@ -49,6 +63,8 @@ impl GcmKey {
         };
         Self {
             aes,
+            #[cfg(any(test, all(target_os = "android", target_arch = "arm")))]
+            video: None,
             hash: <GHash as ghash::universal_hash::KeyInit>::new((&hash_key).into()),
         }
     }

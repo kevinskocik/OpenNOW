@@ -8,6 +8,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FirstInstallDefaultsTest {
+    @Test fun fireTvProfilePreservesOtherSettingsAndAllowsLaterChanges() {
+        val old = firstInstallSettings(false, androidTvProfile = true)
+        val configured = old.copy(
+            showStatsOnLaunch = false,
+            stream = old.stream.copy(region = "test-region", videoOutput = StreamVideoOutput.WebRtcTexture,
+                hdrEnabled = true, streamSharpeningEnabled = true, colorQuality = ColorQuality.TenBit420),
+        ).withFireTv4kDefaults()
+        val saved = loadAndroidSettings(OpenNowJson.encodeToString(configured), false, androidTvProfile = true)
+        assertFalse(saved.showStatsOnLaunch)
+        assertTrue(saved.experimentalSpaceUi)
+        assertEquals(StreamPreset.Custom, saved.streamPreset)
+        with(saved.stream) {
+            assertEquals("test-region", region)
+            assertEquals("3840x2160", resolution)
+            assertEquals(60, fps)
+            assertEquals(35, maxBitrateMbps)
+            assertEquals(VideoCodec.H265, codec)
+            assertEquals(ColorQuality.EightBit420, colorQuality)
+            assertTrue(experimentalNvst)
+            assertFalse(hdrEnabled)
+            assertFalse(streamSharpeningEnabled)
+            assertTrue(shouldPreferDirectSdrSurface(this, false, false))
+        }
+        val changed = saved.copy(stream = saved.stream.copy(experimentalNvst = false, fps = 30))
+        val reloaded = loadAndroidSettings(OpenNowJson.encodeToString(changed), false, androidTvProfile = true)
+        assertEquals(changed.stream, reloaded.stream)
+    }
+
     @Test
     fun freshInstallUsesSelectedProfileAndPersistsItOnce() {
         for (playStoreRelease in listOf(false, true)) {

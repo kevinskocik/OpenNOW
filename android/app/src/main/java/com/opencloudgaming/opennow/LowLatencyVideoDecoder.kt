@@ -286,20 +286,25 @@ class LowLatencyVideoDecoder(
             }
 
             if (isMediaTekDecoder(normalizedCodecName)) {
-                putInt(format, "vendor.mtk-dec-low-latency", 1)
-                putInt(format, "vendor.mtk-dec-lowlatency", 1)
-                putInt(format, "vendor.mtk-ext-dec-low-latency.enable", 1)
-                putInt(format, "vendor.mtk-ext-dec-lowlatency.enable", 1)
-                putInt(format, "vendor.mtk-vdec-lowlatency", 1)
-                putInt(format, "vendor.mtk-vdec-low-latency", 1)
-                putInt(format, "vendor.mtk.vdec.lowlatency", 1)
-                putInt(format, "vendor.mtk.vdec.low-latency", 1)
-                putInt(format, "vendor.mtk.dec.lowlatency", 1)
-                putInt(format, "vendor.mtk.dec.low-latency", 1)
-                putInt(format, "vendor.mtk.ext.dec.lowlatency.enable", 1)
+                applyMediaTekHints(format)
             }
 
             Log.i(TAG, "Applied low latency decoder format for codec=$codecName")
+        }
+
+        // Fire TV keeps the negotiated operating rate and frame-drop policy.
+        internal fun applyMediaTekHints(format: MediaFormat) {
+            putInt(format, "vendor.mtk-dec-low-latency", 1)
+            putInt(format, "vendor.mtk-dec-lowlatency", 1)
+            putInt(format, "vendor.mtk-ext-dec-low-latency.enable", 1)
+            putInt(format, "vendor.mtk-ext-dec-lowlatency.enable", 1)
+            putInt(format, "vendor.mtk-vdec-lowlatency", 1)
+            putInt(format, "vendor.mtk-vdec-low-latency", 1)
+            putInt(format, "vendor.mtk.vdec.lowlatency", 1)
+            putInt(format, "vendor.mtk.vdec.low-latency", 1)
+            putInt(format, "vendor.mtk.dec.lowlatency", 1)
+            putInt(format, "vendor.mtk.dec.low-latency", 1)
+            putInt(format, "vendor.mtk.ext.dec.lowlatency.enable", 1)
         }
 
         private fun isQualcommDecoder(codecName: String): Boolean {
@@ -366,7 +371,7 @@ class LowLatencyVideoDecoder(
             }
         }
 
-        private fun applyLowLatencyParameters(
+        internal fun applyLowLatencyParameters(
             parameters: OpenNowMediaCodecTuning.ParameterSetter,
             standardLowLatencyEnabled: Boolean,
             vendorLowLatencyEnabled: Boolean,

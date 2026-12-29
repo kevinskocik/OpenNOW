@@ -20,6 +20,27 @@ internal fun firstInstallSettings(
     (if (playStoreRelease) playStoreFirstInstallSettings() else apkFirstInstallSettings())
         .copy(experimentalSpaceUi = androidTvProfile || gamingHandheld)
 
+// The private Fire TV build uses Custom so the low-memory TV recommendation
+// cannot replace the tested profile when the codec probe finishes.
+internal fun AppSettings.withFireTv4kDefaults(): AppSettings = copy(
+    streamPreset = StreamPreset.Custom,
+    stream = stream.copy(
+        resolution = "3840x2160",
+        aspectRatio = "16:9",
+        fps = 60,
+        maxBitrateMbps = 35,
+        codec = VideoCodec.H265,
+        colorQuality = ColorQuality.EightBit420,
+        hdrEnabled = false,
+        hdrDisplay = null,
+        streamSharpeningEnabled = false,
+        videoOutput = StreamVideoOutput.MediaCodecSurface,
+        experimentalNvst = true,
+        browserClientMode = false,
+    ),
+    nvstOptInVersion = NVST_OPT_IN_VERSION,
+)
+
 // Also resolves "Default" for older saved settings which have no video-output choice yet.
 internal fun defaultStreamVideoOutput(playStoreRelease: Boolean): StreamVideoOutput =
     if (playStoreRelease) PLAY_STORE_VIDEO_OUTPUT else APK_VIDEO_OUTPUT

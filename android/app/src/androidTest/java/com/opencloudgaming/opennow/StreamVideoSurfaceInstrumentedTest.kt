@@ -40,10 +40,290 @@ import org.webrtc.JavaI420Buffer
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RendererCommon
 import org.webrtc.VideoFrame
+import org.webrtc.VideoCodecInfo
+import org.webrtc.VideoCodecStatus
+import org.webrtc.VideoDecoder
 import kotlin.math.roundToInt
 
 class StreamVideoSurfaceInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun fireTvNvstDirectHevcSurvivesLateSurfaceAndReconnect() = runFireTvHevc(false)
+
+    @Test fun fireTvMain10DirectSdr() = runFireTvHevc(false, main10 = true)
+
+    @Test fun fireTvComparePresentation() = runFireTvHevc(true)
+
+    @Test fun fireTvMeasureVsync() = runFireTvHevc(compare = true, probe = true)
+
+    @Test fun fireTvCompareBufferedPacing() = runFireTvHevc(compare = true, compareBuffered = true)
+
+    @Test fun fireTvCompareDecodeBoost() = runFireTvHevc(compare = true, compareDecode = true)
+
+    @Test fun fireTvCompareShortLead() = runFireTvHevc(compare = true, compareLead = true)
+
+    private fun runFireTvHevc(compare: Boolean, probe: Boolean = false, compareBuffered: Boolean = false,
+        compareDecode: Boolean = false, compareLead: Boolean = false, main10: Boolean = false) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        org.junit.Assume.assumeTrue(useTvSurfacePacing(context))
+        // Exercise the packaged JNI library without allocating a cloud session.
+        assertFalse(NvstBridge.input(0L, byteArrayOf(), false))
+        assertFalse(NvstBridge.inputTimed(0L, byteArrayOf(), false, 2L))
+        WebRtcRuntime.ensureInitialized(context)
+        val (width, height) = if (main10) 2560 to 1440 else 3840 to 2160
+        val asset = if (main10) "gray-qhd10.hevc" else "gray-uhd.hevc"
+        // Synthetic HEVC, one IDR and 59 dependent frames, each a length-prefixed Annex B access unit.
+        val data = java.io.DataInputStream(instrumentation.context.assets.open(asset)).use { source ->
+            List(60) {
+                val bytes = ByteArray(source.readInt()).also { source.readFully(it) }
+                ByteBuffer.allocateDirect(bytes.size).apply { put(bytes); flip() }
+            }
+        }
+        val egl = EglBase.create()
+        var created: StreamVideoSurface? = null
+        try {
+            compose.setContent {
+                AndroidView(modifier = Modifier.fillMaxSize(), factory = {
+                    StreamVideoSurface(it, hdr = false, preferDirectSdr = true).also { view ->
+                        created = view
+                        view.init(egl.eglBaseContext, object : RendererCommon.RendererEvents {
+                            override fun onFirstFrameRendered() = Unit
+                            override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
+                        }, EglBase.CONFIG_PLAIN, GlRectDrawer())
+                    }
+                })
+            }
+            val view = compose.runOnIdle { checkNotNull(created) }
+            val modes = if (compareLead) listOf(SurfacePresentationMode.ResponsiveDisplaySync,
+                SurfacePresentationMode.LowLatencyDisplaySync, SurfacePresentationMode.ResponsiveDisplaySync,
+                SurfacePresentationMode.LowLatencyDisplaySync)
+            else if (compareDecode) List(4) { SurfacePresentationMode.ResponsiveDisplaySync }
+            else if (compareBuffered) listOf(SurfacePresentationMode.BufferedDisplaySync,
+                SurfacePresentationMode.ResponsiveDisplaySync)
+            else if (probe) listOf(SurfacePresentationMode.ResponsiveDisplaySync)
+            else if (compare) listOf(SurfacePresentationMode.MediaCadence, SurfacePresentationMode.Immediate,
+                SurfacePresentationMode.DisplaySync, SurfacePresentationMode.AdaptiveDisplaySync)
+            else List(2) { fireTvPresentationMode(60, testProfile = true, model = android.os.Build.MODEL) }
+            modes.forEachIndexed { pass, mode ->
+                if (!compare && pass == 1) {
+                    compose.runOnIdle { view.restoreDirectForNvst() }
+                }
+                var attached = false
+                val trace = NvstVideoPipeline(60)
+                if (probe) trace.renderProbe = { target, predicted, rendered ->
+                    android.util.Log.i("OpenNOWVsyncTest", "$target $predicted $rendered")
+                }
+                // ABBA balances warm-up and run order between identical streams.
+                val boost = !compareDecode || pass == 1 || pass == 2
+                val factory = OpenNowVideoDecoderFactory(egl.eglBaseContext, requestedFps = { 60 },
+                    directJavaDecode = true, fireTvNvst = true, pipeline = trace,
+                    fireTvPresentation = mode, fireTvDecodeBoost = boost, main10Sdr = main10, maxBitrateMbps = 50,
+                    decoderSurface = { if (attached) view.decoderTarget else null },
+                    directSdrEnabled = { view.prefersDirectSdr },
+                    requestTextureOutput = view::requestTextureOutput)
+                val decoder = checkNotNull(factory.createDecoder(VideoCodecInfo("H265", emptyMap(), emptyList())))
+                val input = NvstDecoderInput(decoder.supportsBorrowedNvstInput())
+                val frames = java.util.concurrent.atomic.AtomicInteger()
+                val direct = java.util.concurrent.atomic.AtomicBoolean(true)
+                val callbackPriority = java.util.concurrent.atomic.AtomicInteger(Int.MAX_VALUE)
+                val pauseOutput = java.util.concurrent.atomic.AtomicBoolean(false)
+                val paused = CountDownLatch(1)
+                val resume = CountDownLatch(1)
+                fun feed(index: Int = 0, timestamp: Long = System.nanoTime()): VideoCodecStatus {
+                    val image = input.frame(data[index % 60], timestamp, index % 60 == 0)
+                    trace.incoming(image.captureTimeNs, true)
+                    return try { decoder.decode(image, VideoDecoder.DecodeInfo(false, 0)) } finally { image.release() }
+                }
+                try {
+                    assertEquals(VideoCodecStatus.OK, decoder.initDecode(VideoDecoder.Settings(2, width, height)) { frame, _, _ ->
+                        if (frame.buffer !is MediaCodecSurfaceBuffer) direct.set(false)
+                        if (callbackPriority.get() == Int.MAX_VALUE) {
+                            callbackPriority.set(android.os.Process.getThreadPriority(android.os.Process.myTid()))
+                        }
+                        view.onFrame(frame)
+                        frames.incrementAndGet()
+                        if (pauseOutput.getAndSet(false)) {
+                            paused.countDown()
+                            resume.await(4, TimeUnit.SECONDS)
+                        }
+                    })
+                    assertEquals(VideoCodecStatus.NO_OUTPUT, feed())
+                    compose.waitUntil(5000) { view.decoderTarget?.surface?.isValid == true }
+                    compose.waitUntil(5000) { view.decoderTarget?.refresh != null }
+                    attached = true
+                    val start = System.nanoTime()
+                    var index = 0
+                    // A cold codec can retry before its first output. Allow its one-second
+                    // warmup, then measure a full three seconds at the negotiated cadence.
+                    var firstOutput = -1
+                    var steadyStart = -1
+                    var afterStartup = 0
+                    val steadyFrames = if (compare) 480 else 180
+                    var baseline = ""
+                    for (i in 0 until 240 + steadyFrames) {
+                        if (firstOutput < 0 && frames.get() > 0) firstOutput = i
+                        if (steadyStart < 0 && i >= 120 && firstOutput >= 0 && i >= firstOutput + 60) {
+                            steadyStart = i
+                            afterStartup = frames.get()
+                            baseline = trace.report(parseNvstNetworkMetrics(",,,"))
+                        }
+                        if (steadyStart < 0 && i >= 240) throw AssertionError("No stable direct output after 4s")
+                        val due = start + i * 1_000_000_000L / 60
+                        // Identical source cadence and periodic delivery jitter for each mode.
+                        val injectJitter = !compareLead || pass == 1 || pass == 2
+                        val jitter = if (compare && injectJitter && i % 12 == 5) 8_000_000L else 0L
+                        TimeUnit.NANOSECONDS.sleep((due + jitter - System.nanoTime()).coerceAtLeast(0L))
+                        val status = feed(index++, if (compare) due else System.nanoTime())
+                        // As in NVST, respond to a startup resync request with an IDR.
+                        if (status == VideoCodecStatus.NO_OUTPUT && steadyStart < 0) {
+                            index = 0
+                            continue
+                        }
+                        if (status != VideoCodecStatus.OK) {
+                            val events = NativeInputDiagnostics.snapshot().lineSequence()
+                                .filter { "direct surface" in it || "retrying direct" in it }.toList().takeLast(4).joinToString()
+                            throw AssertionError("pass=$pass frame=$i status=$status $events")
+                        }
+                        if (steadyStart >= 0 && i - steadyStart == steadyFrames - 1) break
+                    }
+                    assertTrue(direct.get() && view.prefersDirectSdr)
+                    val expectedPriority = if (mode == SurfacePresentationMode.LowLatencyDisplaySync)
+                        android.os.Process.THREAD_PRIORITY_DISPLAY - 2 else android.os.Process.THREAD_PRIORITY_DISPLAY
+                    assertEquals(expectedPriority, callbackPriority.get())
+                    assertTrue("Steady direct frames: ${frames.get() - afterStartup}", frames.get() - afterStartup >= steadyFrames * 11 / 12)
+                    assertEquals(width to height, view.currentDecodedSize())
+                    val report = trace.report(parseNvstNetworkMetrics(",,,"))
+                    android.util.Log.i("OpenNOWPipelineTest", report)
+                    fun count(key: String) = report.substringAfter(" $key=").substringBefore(' ').toLong()
+                    if (main10) {
+                        assertEquals(HevcPrecision(10, 10, 1), trace.hevcInput)
+                        assertTrue(count("boostStarts") > 0)
+                        assertTrue(trace.codecOutput.contains("outputColor="))
+                    }
+                    assertTrue(count("submitted") >= 165)
+                    assertTrue(count("queued") >= count("output") && count("output") >= count("submitted"))
+                    assertTrue(count("codecUs") > 0 && count("queueUs") > 0)
+                    if (compare) {
+                        fun delta(key: String) = count(key) - baseline.substringAfter(" $key=").substringBefore(' ').toLong()
+                        val period = checkNotNull(view.decoderTarget?.refresh).periodNs
+                        val lead = delta("leadUs") / delta("submitted")
+                        android.util.Log.i("OpenNOWPacing", "mode=$mode periodNs=$period durationNs=${delta("timeNs")} " +
+                            "submitted=${delta("submitted")} rendered=${delta("rendered")} gaps=${delta("renderGaps")} leadUs=$lead " +
+                            "jitterTest=${!compareLead || pass == 1 || pass == 2} boost=$boost lockUs=${delta("callbackWaitUs") / delta("output")} " +
+                            "inputUs=${delta("inputCallUs") / delta("queued")} later=${delta("outputWithLaterInput")} " +
+                            "codecUs=${delta("codecUs") / delta("output")} shortLead=${delta("shortLead")} sharedSlots=${delta("sharedSlots")}")
+                        if (mode == SurfacePresentationMode.Immediate) assertEquals(0L, lead)
+                        return@forEachIndexed
+                    }
+                    // Hold the callback thread after presentation, outside the codec lock.
+                    // Leave real input outstanding across a short gap and a longer stall.
+                    pauseOutput.set(true)
+                    repeat(5) { assertEquals(VideoCodecStatus.OK, feed(it)) }
+                    assertTrue(paused.await(2, TimeUnit.SECONDS))
+                    assertEquals(VideoCodecStatus.OK, feed(5))
+                    assertEquals(VideoCodecStatus.OK, feed(6))
+                    Thread.sleep(if (pass == 0) 300L else 800L)
+                    val statusAfterPause = try { feed(7) } finally { resume.countDown() }
+                    assertEquals(if (pass == 0) VideoCodecStatus.OK else VideoCodecStatus.NO_OUTPUT, statusAfterPause)
+                    val stalledAt = frames.get()
+                    var recoveryIndex = if (pass == 0) 8 else 0
+                    repeat(180) {
+                        val status = feed(recoveryIndex++)
+                        if (status == VideoCodecStatus.NO_OUTPUT) recoveryIndex = 0
+                        else assertEquals(VideoCodecStatus.OK, status)
+                        Thread.sleep(17)
+                    }
+                    assertTrue("Direct playback did not recover", frames.get() - stalledAt >= 60)
+                    assertTrue(direct.get() && view.prefersDirectSdr)
+                    if (pass == 0) {
+                        compose.runOnIdle {
+                            val target = checkNotNull(view.decoderTarget)
+                            view.requireTextureFrames()
+                            assertTrue(view.decoderTarget === target && target.surface.isValid)
+                        }
+                        assertEquals(VideoCodecStatus.OK, feed())
+                        compose.waitUntil(5000) { view.decoderTarget == null && view.holder.surface.isValid }
+                    } else {
+                        attached = false
+                        assertEquals(VideoCodecStatus.NO_OUTPUT, feed())
+                        val previous = view.decoderTarget
+                        val window = compose.runOnIdle {
+                            (0 until view.childCount).map { view.getChildAt(it) }
+                                .single { it is android.view.SurfaceView && it.holder === view.holder }
+                        }
+                        compose.runOnIdle { window.visibility = View.GONE }
+                        compose.waitUntil(5000) { view.decoderTarget == null }
+                        compose.runOnIdle { window.visibility = View.VISIBLE }
+                        compose.waitUntil(5000) { view.decoderTarget !== previous && view.decoderTarget?.surface?.isValid == true }
+                        attached = true
+                        val before = frames.get()
+                        var next = 0
+                        repeat(100) {
+                            val status = feed(next++)
+                            if (status == VideoCodecStatus.NO_OUTPUT) next = 0
+                            else assertEquals(VideoCodecStatus.OK, status)
+                            Thread.sleep(17)
+                        }
+                        compose.waitUntil(5000) { frames.get() > before }
+                        assertTrue(direct.get() && view.prefersDirectSdr)
+                    }
+                } finally {
+                    resume.countDown()
+                    decoder.release()
+                }
+            }
+        } finally {
+            compose.runOnIdle { created?.prepareForRelease() }
+            created?.release()
+            egl.release()
+        }
+    }
+
+    @Test fun fireTvEglFollowsUhdFramesAndReturnsToLayoutSize() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        org.junit.Assume.assumeTrue(context.packageManager.hasSystemFeature("amazon.hardware.fire_tv"))
+        WebRtcRuntime.ensureInitialized(context)
+        val egl = EglBase.create()
+        var created: StreamVideoSurface? = null
+        try {
+            compose.setContent {
+                AndroidView(modifier = Modifier.fillMaxSize(), factory = {
+                    StreamVideoSurface(it, hdr = false).also { view ->
+                        created = view
+                        view.init(egl.eglBaseContext, object : RendererCommon.RendererEvents {
+                            override fun onFirstFrameRendered() = Unit
+                            override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) = Unit
+                        }, EglBase.CONFIG_PLAIN, GlRectDrawer())
+                    }
+                })
+            }
+            val view = compose.runOnIdle { checkNotNull(created) }
+            compose.waitUntil(5_000) { view.holder.surface.isValid && view.width > 0 }
+            val mode = checkNotNull(view.display).mode
+            org.junit.Assume.assumeTrue(mode.physicalWidth == 3840 && mode.physicalHeight == 2160)
+            org.junit.Assume.assumeTrue(view.width == 1920 && view.height == 1080)
+            val holder = view.holder
+            for ((w, h) in listOf(3840 to 2160, 1920 to 1080, 3840 to 2160)) {
+                submitFrame(view, w, h)
+                compose.waitUntil(8_000) { holder.surfaceFrame.width() == w && holder.surfaceFrame.height() == h }
+                // Submit again after resize so EGL swaps buffers at the new dimensions.
+                repeat(4) {
+                    submitFrame(view, w, h)
+                    android.os.SystemClock.sleep(100)
+                }
+                compose.runOnIdle {
+                    assertTrue(view.holder === holder)
+                    assertEquals(w, holder.surfaceFrame.width())
+                    assertEquals(h, holder.surfaceFrame.height())
+                }
+            }
+        } finally {
+            compose.runOnIdle { created?.prepareForRelease() }
+            created?.release()
+            egl.release()
+        }
+    }
 
     @Test fun repeatedMakeCurrentSkipsTheEglLockForTheBoundContextAndSurface() {
         val connection = EglBase.EglConnection.createEgl14(EglBase.CONFIG_PIXEL_BUFFER)

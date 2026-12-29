@@ -33,6 +33,10 @@ pub(super) struct NackQueue {
 }
 
 impl NackQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
     pub(super) fn request(&mut self, first: u64, last: u64, now: Instant) {
         if first > last {
             return;

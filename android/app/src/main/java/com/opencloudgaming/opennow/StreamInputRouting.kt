@@ -1541,6 +1541,8 @@ internal data class AndroidGamepadAxisAvailability(
     val ry: Boolean = true,
     val hatX: Boolean = true,
     val hatY: Boolean = true,
+    val analogLeftTrigger: Boolean = false,
+    val analogRightTrigger: Boolean = false,
 ) {
     fun hasLeftStickPair(): Boolean = x && y
     fun hasHatPair(): Boolean = hatX && hatY

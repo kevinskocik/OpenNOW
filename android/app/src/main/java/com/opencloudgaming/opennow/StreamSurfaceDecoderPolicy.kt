@@ -21,20 +21,35 @@ internal fun needsVivoY56TextureOutput(
         else -> false
     }
 
-/** Shader processing and ten-bit SDR keep the established texture/color path. */
+/** Narrow opt-in for the verified Main 10 decoder and opaque NVST output. */
+internal fun fireTvMain10Device(context: android.content.Context): Boolean =
+    Build.MODEL == "AFTKRT" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isTvComparisonBuild(context)
+
+internal fun StreamSettings.fireTvMain10Sdr(enabled: Boolean): Boolean {
+    if (!enabled || !experimentalNvst || browserClientMode || hdrEnabled || codec != VideoCodec.H265 ||
+        colorQuality != ColorQuality.TenBit420 || fps != 60) return false
+    val (width, height) = streamResolutionPixels(this)
+    return (width == 2560 && height == 1440) || (width == 3840 && height == 2160)
+}
+
 internal fun shouldPreferDirectSdrSurface(
     settings: StreamSettings,
     playStoreRelease: Boolean = BuildConfig.PLAY_STORE_RELEASE,
     needsTextureOutput: Boolean = needsVivoY56TextureOutput(settings),
+    fireTvMain10: Boolean = false,
 ): Boolean {
     val output = if (settings.videoOutput == StreamVideoOutput.Default) {
         defaultStreamVideoOutput(playStoreRelease)
     } else settings.videoOutput
     return output == StreamVideoOutput.MediaCodecSurface && !needsTextureOutput && !settings.hdrEnabled &&
-        !settings.usesTenBitStreamProfile() && !streamSharpnessShaderActive(
+        (!settings.usesTenBitStreamProfile() || settings.fireTvMain10Sdr(fireTvMain10)) && !streamSharpnessShaderActive(
             streamSharpnessShaderStrength(settings.streamSharpeningEnabled, settings.streamSharpeningAmount),
         )
 }
+
+internal fun supportsFireTvBoostProfile(width: Int, height: Int, fps: Int, maxBitrateMbps: Int?): Boolean =
+    fps == 60 && ((width == 3840 && height == 2160) ||
+        (width == 2560 && height == 1440 && maxBitrateMbps == 50))
 
 internal fun sdrSurfaceDecoderConfiguration(
     codec: VideoCodec,
@@ -45,6 +60,10 @@ internal fun sdrSurfaceDecoderConfiguration(
     tunePerformance: Boolean,
     lowLatency: Boolean,
     standardLowLatency: Boolean,
+    fireTvLowLatency: Boolean = false,
+    fireTvDecodeBoost: Boolean = false,
+    maxBitrateMbps: Int? = null,
+    main10Sdr: Boolean = false,
 ): SurfaceDecoderConfiguration? {
     if (width <= 0 || height <= 0 || fps <= 0) return null
     val mime = codec.mediaMimeType()
@@ -52,17 +71,41 @@ internal fun sdrSurfaceDecoderConfiguration(
     val supported = runCatching {
         val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { it.name == name }
             ?: return@runCatching false
+        val caps = info.getCapabilitiesForType(mime)
+        if (main10Sdr && (codec != VideoCodec.H265 || caps.profileLevels.none {
+                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            })) return@runCatching false
         !info.isEncoder && CodecProbe.isOpenNowHardwareDecoderAllowed(info) &&
-            info.getCapabilitiesForType(mime).videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+            caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
     }.getOrDefault(false)
     if (!supported) return null
+    val mediaTekHints = fireTvLowLatency && !lowLatency && codec == VideoCodec.H265 &&
+        name.equals("OMX.MTK.VIDEO.DECODER.HEVC", ignoreCase = true) && fps == 60
+    val boost = mediaTekHints && fireTvDecodeBoost &&
+        supportsFireTvBoostProfile(width, height, fps, maxBitrateMbps) &&
+        Build.MODEL == "AFTKRT" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val format = MediaFormat.createVideoFormat(mime, width, height).apply {
         // Stream FPS is not capped to the display rate. 120/240/360 retain their exact hint.
         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        // Leave SDR colorimetry to the HEVC VUI. Do not inject HDR transfer or mastering metadata.
+        if (main10Sdr) setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
         if (tunePerformance) LowLatencyVideoDecoder.applyStreamFormat(this, name, fps, lowLatency, standardLowLatency)
+        if (mediaTekHints) LowLatencyVideoDecoder.applyMediaTekHints(this)
+        if (boost) {
+            // Resource hints only. Do not change stream cadence or frame-drop policy.
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, 2 * fps)
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
     }
-    return SurfaceDecoderConfiguration(name, format) { decoder ->
-        LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, standardLowLatency)
+    return SurfaceDecoderConfiguration(name, format, boosted = boost) { decoder ->
+        if (mediaTekHints) {
+            // Isolate the platform request from unsupported vendor extensions.
+            if (boost) LowLatencyVideoDecoder.applyLowLatencyParameters({ decoder.setParameters(it) }, true, false)
+            LowLatencyVideoDecoder.applyLowLatencyParameters({ decoder.setParameters(it) }, standardLowLatency && !boost, true)
+            NativeInputDiagnostics.addRetained("firetv-low-latency",
+                "Requested HEVC MediaTek hints codec=$name platformLowLatency=$standardLowLatency boost=$boost")
+        } else LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, standardLowLatency)
     }
 }
 

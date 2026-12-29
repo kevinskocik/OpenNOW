@@ -1,0 +1,13 @@
+Build,Measurement,Samples,Unit,Mean ms,Maximum ms
+Latency,Android dispatch,6723,events,1.8201,
+Latency,Local routing,6723,events,0.1708,
+Latency,Android sender queue,6723,events,0.2698,
+Latency,Native queue (all input packets),8764,packets,0.5807,23.618
+Latency,Android event to NVST channel,6676,events,2.9692,32.058
+Latency,First event to next DTLS write (proxy),6614,batches,3.3564,
+Boost,Android dispatch,5589,events,1.8185,
+Boost,Local routing,5589,events,0.242,
+Boost,Android sender queue,5589,events,0.3141,
+Boost,Native queue (all input packets),7363,packets,0.608,14.29
+Boost,Android event to NVST channel,5589,events,3.1284,32.217
+Boost,First event to next DTLS write (proxy),5537,batches,3.5095,

@@ -2344,9 +2344,12 @@ private fun RuntimeCodecReport.bestStreamingFallbackCodec(): VideoCodec =
         .firstOrNull { codec -> capabilities.firstOrNull { it.codec == codec }?.streamingDecoderUsableForLaunch() == true }
         ?: VideoCodec.H264
 
-internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?): StreamSettings {
+internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?, fireTvMain10: Boolean = false): StreamSettings {
     val availableSettings = withAndroidSettingsAvailability().withAndroidHdrCompatibility(report?.androidTvProfile == true)
-    if (availableSettings != this) return availableSettings.adjustedForDevice(report)
+    if (availableSettings != this) return availableSettings.adjustedForDevice(report, fireTvMain10)
+    val directMain10 = fireTvMain10Sdr(fireTvMain10) && shouldPreferDirectSdrSurface(
+        this, needsTextureOutput = false, fireTvMain10 = true,
+    )
 
     if (
         report?.androidTvProfile == true &&
@@ -2368,7 +2371,7 @@ internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?): Stre
         }
         val lowPowerProfile = copy(
             codec = effectiveCodec,
-            colorQuality = ColorQuality.EightBit420,
+            colorQuality = if (directMain10 && effectiveCodec == VideoCodec.H265) colorQuality else ColorQuality.EightBit420,
             fps = minOf(fps, LOW_POWER_TV_FPS_CAP),
             hdrEnabled = false,
             hdrDisplay = null,
@@ -2399,7 +2402,7 @@ internal fun StreamSettings.adjustedForDevice(report: RuntimeCodecReport?): Stre
         VideoCodec.H264 -> adjusted.copy(colorQuality = ColorQuality.EightBit420)
         VideoCodec.H265,
         VideoCodec.AV1 -> adjusted.copy(
-            colorQuality = adjusted.androidWebRtcColorQuality(),
+            colorQuality = if (directMain10 && effectiveCodec == VideoCodec.H265) colorQuality else adjusted.androidWebRtcColorQuality(),
         )
     }.withStableAndroidCloudMatchProfile()
         .withoutAndroidTvSharpening(report)

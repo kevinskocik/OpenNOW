@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import android.os.SystemClock
+import com.opencloudgaming.opennow.NvstVideoPipeline.Count
 import androidx.annotation.Keep
 import kotlinx.serialization.json.*
 import org.webrtc.*
@@ -13,20 +14,35 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
+internal data class NvstPipelineCounters(
+    val expected: Long, val received: Long, val assembled: Long, val backpressure: Long, val recoveries: Long,
+)
+
+internal data class NvstArrivalCounters(
+    val samples: Long, val firstGaps: Long, val assemblyGaps: Long,
+    val assemblyUs: Long, val handoffUs: Long, val slowHandoffs: Long,
+)
+
 internal data class NvstNetworkMetrics(
     val jitterMs: Double?,
     val lossPct: Double?,
     val pingMs: Int?,
     val duplicateStunResponses: Long? = null,
+    val pipeline: NvstPipelineCounters? = null,
+    val arrival: NvstArrivalCounters? = null,
 )
 
 internal fun parseNvstNetworkMetrics(detail: String): NvstNetworkMetrics {
     val values = detail.split(',')
     fun value(index: Int) = values.getOrNull(index)?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
+    val counters = (4..8).mapNotNull { values.getOrNull(it)?.toLongOrNull()?.takeIf { n -> n >= 0 } }
+    val a = (9..14).mapNotNull { values.getOrNull(it)?.toLongOrNull()?.takeIf { n -> n >= 0 } }
     return NvstNetworkMetrics(
         value(0), value(1)?.takeIf { it <= 100 },
         value(2)?.takeIf { it <= Int.MAX_VALUE }?.roundToInt(),
         values.getOrNull(3)?.toLongOrNull()?.takeIf { it >= 0 },
+        if (counters.size == 5) NvstPipelineCounters(counters[0], counters[1], counters[2], counters[3], counters[4]) else null,
+        if (a.size == 6 && counters.size == 5) NvstArrivalCounters(a[0], a[1], a[2], a[3], a[4], a[5]) else null,
     )
 }
 
@@ -153,6 +169,7 @@ internal object NvstBridge {
     external fun run(handle: Long, context: String, callback: NvstTransport)
     external fun stop(handle: Long)
     external fun input(handle: Long, bytes: ByteArray, partial: Boolean): Boolean
+    external fun inputTimed(handle: Long, bytes: ByteArray, partial: Boolean, ageMs: Long): Boolean
     external fun microphoneEnabled(handle: Long, enabled: Boolean)
     external fun microphone(handle: Long, samples: ShortArray, timestamp: Long, restart: Boolean): Boolean
     external fun keyframe(handle: Long)
@@ -172,7 +189,14 @@ internal class NvstTransport(
     private val rumble: (GamepadRumbleCommand) -> Unit,
     private val recordingAudio: (ByteBuffer) -> Unit = {},
     private val recordingMicrophone: (ShortArray) -> Unit = {},
+    private val pipeline: NvstVideoPipeline? = null,
 ) {
+    private val fastPath = pipeline != null && settings.fps == 60 &&
+        android.os.Build.MODEL == "AFTKRT" && android.os.Build.VERSION.SDK_INT >= 30 &&
+        context.packageManager.hasSystemFeature("amazon.hardware.fire_tv")
+
+    @Keep fun useFireTvFastPath(): Boolean = fastPath
+
     private val handle = NvstBridge.create()
     @Volatile private var stopped = false
     @Volatile var inputReady = false
@@ -207,11 +231,14 @@ internal class NvstTransport(
     private var codecName: String? = null
     @Volatile private var decodedResolution: String? = null
     @Volatile private var decodeTimeMs: Double? = null
+    private var videoPriorityApplied = false
     private var decoderInput: NvstDecoderInput? = null
     private val decodeInfo = VideoDecoder.DecodeInfo(false, 0)
     private val dlssStats = GfnDlssStats()
     private val decodedSize = DecodedResolutionTracker()
     private val initialDecoderSize = nvstDecoderInitialSize(session, settings)
+    private val inputTiming = pipeline?.let { ControllerInputTiming() }
+    private val inputSendQueue = InputSendQueue()
     private val inputWorker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(128), { task -> Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
@@ -219,6 +246,7 @@ internal class NvstTransport(
         }, "OpenNOW-NVST-input") }, ThreadPoolExecutor.AbortPolicy())
 
     fun start() {
+        if (inputTiming != null) inputWorker.prestartCoreThread()
         Thread({
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
@@ -252,16 +280,31 @@ internal class NvstTransport(
 
     fun awaitStopped() { finished.await() }
 
-    fun sendInput(bytes: ByteArray, partial: Boolean): Boolean {
+    fun sendInput(bytes: ByteArray, partial: Boolean, stickSample: StickSampleKey? = null,
+        timing: ControllerEventTime? = null): Boolean {
         if (stopped || !inputReady) return false
-        return try {
-            inputWorker.execute {
-                if (!stopped && !NvstBridge.input(handle, bytes, partial)) {
-                    NativeInputDiagnostics.retain("nvst.input", "NVST input send rejected")
+        return inputSendQueue.submit(bytes, SystemClock.uptimeMillis(), stickSample, timing = timing) { packet ->
+            try {
+                inputWorker.execute {
+                    if (!inputSendQueue.claim(packet) || stopped || !inputReady) return@execute
+                    val now = SystemClock.uptimeMillis()
+                    val delayMs = now - packet.queuedAtMs
+                    val time = packet.timing
+                    val sent = if (time == null) NvstBridge.input(handle, packet.bytes, partial)
+                        else NvstBridge.inputTimed(handle, packet.bytes, partial, now - time.eventMs)
+                    if (time != null) inputTiming?.record(time, packet, now, sent)
+                    if (!sent) NativeInputDiagnostics.retain("nvst.input", "NVST input send rejected")
+                    packet.key?.let { key ->
+                        NativeInputDiagnostics.retainThrottled("controller.queue.${key.controllerId}", 1000L) {
+                            "path=nvst queueDelayMs=$delayMs replaced=${packet.replacements} accepted=$sent"
+                        }
+                    }
                 }
+                true
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                false
             }
-            true
-        } catch (_: java.util.concurrent.RejectedExecutionException) { false }
+        }
     }
 
     @Keep fun onNativeInput(bytes: ByteArray) {
@@ -279,7 +322,10 @@ internal class NvstTransport(
         if (kind == "stage") NativeInputDiagnostics.add(detail)
         when (kind) {
             "input-ready" -> inputReady = true
-            "input-unavailable", "error" -> inputReady = false
+            "input-unavailable", "error" -> {
+                inputReady = false
+                inputSendQueue.reset()
+            }
         }
         if (kind == "connected") {
             statsAt = SystemClock.elapsedRealtime()
@@ -293,6 +339,13 @@ internal class NvstTransport(
             }
             val seconds = ((now - statsAt) / 1000.0).coerceAtLeast(0.001)
             val network = parseNvstNetworkMetrics(detail)
+            inputTiming?.takeReport()?.let { android.util.Log.i("OpenNOWInputTiming", it) }
+            pipeline?.let {
+                val finalized = session.finalizedStreamingFeatures
+                android.util.Log.i("OpenNOWPipeline", it.report(network) +
+                    " requestedColor=${settings.colorQuality} hdr=${settings.hdrEnabled}" +
+                    " finalizedBitDepth=${finalized?.bitDepth} finalizedChroma=${finalized?.chromaFormat}")
+            }
             network.duplicateStunResponses?.let { duplicates ->
                 NativeInputDiagnostics.retain(
                     "nvst.rtt",
@@ -319,23 +372,41 @@ internal class NvstTransport(
 
     @Keep fun onNativeMedia(codec: String, bytes: ByteBuffer, timestampNs: Long, keyframe: Boolean, contiguous: Boolean): Boolean {
         if (stopped) return false
-        if (codec.equals("opus", true)) {
+        val pcm = codec == "pcm16"
+        if (pcm || codec.equals("opus", true)) {
             audioOperation {
                 val output = audio ?: run {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
-                    NvstAudioOutput(lowLatencyGameAudio, recordingAudio).also {
+                    // The direct PCM path has no synchronous codec calls. Keep
+                    // audio responsive without the platform audio mixer priority.
+                    android.os.Process.setThreadPriority(if (pcm) android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY
+                        else android.os.Process.THREAD_PRIORITY_AUDIO)
+                    NvstAudioOutput(lowLatencyGameAudio, adaptivePcm = fastPath && pcm,
+                        preferAAudio = fastPath && pcm, recordingAudio = recordingAudio).also {
                         audio = it
-                        NativeInputDiagnostics.addRetained("nvst.audio-worker", "NVST audio independentWorker=true pollMs=5 queuePackets=8")
+                        NativeInputDiagnostics.addRetained("nvst.audio-worker", "NVST audio nativePcm=$pcm independentWorker=true pollMs=5 queuePackets=8")
                     }
                 }
-                output.feed(bytes, timestampNs / 1000, muted)
+                pipeline?.let { output.observe(it, timestampNs, contiguous) }
+                if (pcm) output.feedPcm(bytes, muted)
+                else output.feed(bytes, timestampNs / 1000, muted)
             }
             return true
         }
+        // Wait until the native receiver and audio workers exist so they
+        // don't inherit the handoff thread's priority at creation.
+        if (fastPath && !videoPriorityApplied) {
+            videoPriorityApplied = true
+            runCatching { android.os.Process.setThreadPriority(FIRE_TV_VIDEO_PRIORITY) }
+                .onFailure { android.util.Log.w("OpenNOWPipeline", "Keeping default video priority", it) }
+        }
         receivedFrames.incrementAndGet()
+        pipeline?.incoming(timestampNs, contiguous)
         receivedBytes.addAndGet(bytes.remaining().toLong())
         if (!contiguous) needsKeyframe = true
-        if (needsKeyframe && !keyframe) return false
+        if (needsKeyframe && !keyframe) {
+            pipeline?.count(Count.keyWait)
+            return false
+        }
         val activeDecoder = decoder ?: nvstDecoderOperation("initialization") {
             val created = decoderFactory.createDecoder(VideoCodecInfo(codec, emptyMap(), emptyList()))
                 ?: error("No Android decoder for negotiated NVST codec $codec")
@@ -348,6 +419,8 @@ internal class NvstTransport(
                     }
                     decodeTimeMs = decodeMs?.toDouble()
                     decodedFrames.incrementAndGet()
+                    pipeline?.count(Count.decoded)
+                    if (frame.buffer !is MediaCodecSurfaceBuffer) pipeline?.count(Count.texture)
                     lastDecodedAt.set(SystemClock.elapsedRealtime())
                     sink()?.onFrame(frame)
                     if (firstDecoded.compareAndSet(false, true)) event("streaming", "")
@@ -370,13 +443,22 @@ internal class NvstTransport(
                 }
                 nvstDecodeAccepted(status)
             }
+            if (pipeline?.requestBufferingIdr == true) {
+                pipeline.requestBufferingIdr = false
+                if (accepted && !stopped) NvstBridge.keyframe(handle)
+            }
             needsKeyframe = !accepted
+            pipeline?.count(if (accepted) Count.accepted else Count.rejected)
             accepted
         } finally { image.release() }
     }
 
     @Keep fun onNativeAudioTick() {
-        if (!stopped) audioOperation { audio?.drain() }
+        if (!stopped) audioOperation {
+            val output = audio ?: return@audioOperation
+            pipeline?.let { output.observe(it, null) }
+            output.drain()
+        }
     }
 
     private inline fun audioOperation(block: () -> Unit) {

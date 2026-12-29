@@ -317,6 +317,14 @@ internal fun isAndroidTvProfile(context: Context): Boolean =
     context.packageManager.hasSystemFeature("android.software.leanback") ||
         context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
 
+// Use the same private APK, profile and diagnostics on both comparison devices.
+internal fun isTvComparisonBuild(context: Context): Boolean =
+    BuildConfig.DEBUG && BuildConfig.APPLICATION_ID.endsWith(".firetvtest") &&
+        (context.packageManager.hasSystemFeature("amazon.hardware.fire_tv") || isAndroidTvProfile(context))
+
+internal fun useTvSurfacePacing(context: Context): Boolean =
+    context.packageManager.hasSystemFeature("amazon.hardware.fire_tv") || isTvComparisonBuild(context)
+
 internal fun isLowPowerStreamingProfile(
     androidTvProfile: Boolean,
     renderer: String,
@@ -359,6 +367,12 @@ internal class OpenNowVideoDecoderFactory(
     private val hdrEnabled: () -> Boolean = { false },
     private val decoderSurface: () -> DecoderSurfaceTarget? = { null },
     private val directJavaDecode: Boolean = false,
+    private val fireTvNvst: Boolean = false,
+    private val pipeline: NvstVideoPipeline? = null,
+    private val fireTvPresentation: SurfacePresentationMode = SurfacePresentationMode.DisplaySync,
+    private val fireTvDecodeBoost: Boolean = true,
+    private val maxBitrateMbps: Int? = null,
+    private val main10Sdr: Boolean = false,
     private val directSdrEnabled: () -> Boolean = { false },
     private val requestTextureOutput: (String) -> Unit = {},
 ) : VideoDecoderFactory {
@@ -473,14 +487,27 @@ internal class OpenNowVideoDecoderFactory(
             requestTextureOutput("no approved hardware surface decoder")
             return textureDecoder
         }
+        var retryUntuned = false
         val surfaceDecoder = MediaCodecSurfaceVideoDecoder(exactRequestedFps, decoderSurface,
-            hdr = false, presentationMode = surfacePresentationMode) { width, height, rate ->
+            hdr = false, presentationMode = if (fireTvNvst && directJavaDecode) fireTvPresentation else surfacePresentationMode,
+            fireTvNvst = fireTvNvst,
+            pipeline = pipeline) { width, height, rate ->
             sdrSurfaceDecoderConfiguration(codec, hardwareDecoderImplementation, width, height, rate,
-                tuneSelectedDecoder && !tuningRejected, nativeLowLatencyDecoderEnabled && !tuningRejected,
-                standardLowLatencyEnabled && !tuningRejected)
+                tuneSelectedDecoder && !tuningRejected && !retryUntuned,
+                nativeLowLatencyDecoderEnabled && !tuningRejected && !retryUntuned,
+                standardLowLatencyEnabled && !tuningRejected && !retryUntuned,
+                fireTvLowLatency = fireTvNvst && directJavaDecode && !tuningRejected && !retryUntuned &&
+                    fireTvPresentation.responsive,
+                fireTvDecodeBoost = fireTvDecodeBoost, maxBitrateMbps = maxBitrateMbps,
+                main10Sdr = main10Sdr && codec == VideoCodec.H265)
         }
         return SurfaceOrTextureVideoDecoder(surfaceDecoder, textureDecoder, directSdrEnabled,
-            surfaceFailure = { surfaceDecoder.failureReason }, requestTexture = requestTextureOutput)
+            surfaceFailure = surfaceDecoder::currentSurfaceFailure, requestTexture = requestTextureOutput,
+            prepareDirectRetry = if (fireTvNvst && directJavaDecode) { reason ->
+                retryUntuned = !surfaceDecoder.retryWithBoost
+                NativeInputDiagnostics.addRetained("nvst.surface-retry",
+                    "NVST retrying direct output untuned=$retryUntuned: $reason")
+            } else null)
     }
 
     override fun getSupportedCodecs(): Array<VideoCodecInfo> {

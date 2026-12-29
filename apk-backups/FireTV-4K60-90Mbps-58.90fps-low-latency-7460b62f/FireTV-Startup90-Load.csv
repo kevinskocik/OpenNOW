@@ -1,0 +1,5 @@
+build,ethAtLeast75Mbps,seconds,fps,incoming,latePct
+Hybrid90,True,156.1,59.053,59.988,4.37
+Hybrid90,False,25.2,59.376,60.011,2.38
+Startup90,True,176.3,58.921,59.829,5.74
+Startup90,False,5.0,58.224,59.019,8.75

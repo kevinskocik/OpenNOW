@@ -357,6 +357,7 @@ class NativeStreamClient(
     private var reliableInputState: DataChannel.State? = null
     @Volatile
     private var partiallyReliableInputState: DataChannel.State? = null
+    private val inputSendQueue = InputSendQueue()
     private val pendingInputSends = AtomicInteger(0)
     private val workerInputSendConfirmed = AtomicBoolean(false)
     @Volatile private var dlssStats: GfnDlssStats? = null
@@ -520,9 +521,15 @@ class NativeStreamClient(
     private val nativeTouchMoveLock = Any()
     private val nativeTouchMoveLimiter = NativeTouchMoveLimiter()
     private var nativeTouchMoveFlushJob: Job? = null
+    private val fireTvTestProfile = isTvComparisonBuild(appContext) &&
+        appContext.packageManager.hasSystemFeature("amazon.hardware.fire_tv")
+    private val pendingEventTimes = arrayOfNulls<ControllerEventTime>(GAMEPAD_MAX_CONTROLLERS)
+    private fun controllerTiming(eventMs: Long, receivedMs: Long): ControllerEventTime? =
+        if (fireTvTestProfile && nvstTransport != null) ControllerEventTime(eventMs, receivedMs) else null
+
     private val gamepadStateBurstLock = Any()
     private val gamepadStateBurstLimiters = Array(GAMEPAD_MAX_CONTROLLERS) {
-        GamepadStateBurstLimiter(GAMEPAD_STATE_MIN_SEND_INTERVAL_MS)
+        GamepadStateBurstLimiter()
     }
     private val gamepadStateBurstFlushJobs = arrayOfNulls<Job>(GAMEPAD_MAX_CONTROLLERS)
     private val externalMouseMotionAccumulator = MouseMotionAccumulator(minimumSendIntervalMs = 0L)
@@ -666,7 +673,8 @@ class NativeStreamClient(
 
     fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface {
         val vivoTextureOverride = !settings.hdrEnabled && needsVivoY56TextureOutput(settings)
-        val directSdr = shouldPreferDirectSdrSurface(settings, needsTextureOutput = vivoTextureOverride)
+        val directSdr = shouldPreferDirectSdrSurface(settings, needsTextureOutput = vivoTextureOverride,
+            fireTvMain10 = fireTvMain10Device(appContext))
         return StreamVideoSurface(context, settings.hdrEnabled, directSdr).also { rendererView ->
             renderer?.let { oldRenderer ->
                 releaseRendererInternal(oldRenderer)
@@ -857,7 +865,7 @@ class NativeStreamClient(
         if (updatedSettings == this.settings) return
         this.settings = updatedSettings
         val strength = streamSharpnessShaderStrength(updatedSettings.streamSharpeningEnabled, updatedSettings.streamSharpeningAmount)
-        if (streamSharpnessShaderActive(strength)) renderer?.requestTextureOutput("sharpening needs texture frames")
+        if (streamSharpnessShaderActive(strength)) renderer?.requireTextureFrames()
         rendererSharpnessDrawer?.amount = strength
     }
 
@@ -1525,11 +1533,13 @@ class NativeStreamClient(
     }
 
     private fun resetGamepadStateBurstLimiter() {
+        inputSendQueue.reset()
         synchronized(gamepadStateBurstLock) {
             gamepadStateBurstFlushJobs.indices.forEach { slot ->
                 gamepadStateBurstFlushJobs[slot]?.cancel()
                 gamepadStateBurstFlushJobs[slot] = null
                 gamepadStateBurstLimiters[slot].reset()
+                pendingEventTimes[slot] = null
             }
         }
     }
@@ -2610,13 +2620,29 @@ class NativeStreamClient(
             }
             emitState(if (settings.experimentalNvst) "Connecting experimental NVST" else "Connecting native stream")
             runCatching {
+                val tvPacing = useTvSurfacePacing(appContext)
+                val main10 = settings.fireTvMain10Sdr(fireTvMain10Device(appContext))
+                val preferDirect = tvPacing && shouldPreferDirectSdrSurface(settings, fireTvMain10 = main10)
+                val pipeline = if (isTvComparisonBuild(appContext))
+                    NvstVideoPipeline(settings.fps) else null
+                if (preferDirect) renderer?.restoreDirectForNvst()
                 NvstTransport(appContext, session, settings, lowLatencyGameAudio,
                     OpenNowVideoDecoderFactory(eglBase.eglBaseContext,
                         nativeLowLatencyDecoderEnabled = SettingsStore(appContext).settings.value.nativeLowLatencyDecoder,
                         requestedFps = { settings.fps }, hdrEnabled = { settings.hdrEnabled },
                         decoderSurface = { renderer?.decoderTarget },
-                        directSdrEnabled = { renderer?.prefersDirectSdr == true },
+                        fireTvNvst = tvPacing,
+                        maxBitrateMbps = settings.maxBitrateMbps,
+                        main10Sdr = main10,
+                        fireTvPresentation = fireTvPresentationMode(settings.fps, pipeline != null && fireTvTestProfile, android.os.Build.MODEL),
+                        pipeline = pipeline,
+                        // A missing/retiring view is not a request for textures. The
+                        // direct decoder waits for a valid target before configuring.
+                        directSdrEnabled = {
+                            renderer?.takeIf { it.acceptingFrames }?.prefersDirectSdr ?: preferDirect
+                        },
                         requestTextureOutput = { reason -> renderer?.requestTextureOutput(reason) }, directJavaDecode = true),
+                    pipeline = pipeline,
                     sink = { renderer },
                     recordingAudio = { pcm ->
                         streamRecorder?.queueAudio(
@@ -4149,6 +4175,7 @@ class NativeStreamClient(
     }
 
     private fun dispatchJoystick(event: MotionEvent): Boolean {
+        val receivedAtMs = SystemClock.uptimeMillis()
         val controllerId = controllerIdFor(event)
         activeControllerId = controllerId
         if (!physicalControllerActive) {
@@ -4160,7 +4187,8 @@ class NativeStreamClient(
         physicalControllerConnected = true
         physicalControllerActive = true
         val raw = event.rawGamepadAxes()
-        val axes = AndroidGamepadAxisMapping.resolve(raw, event.axisAvailability())
+        val available = event.axisAvailability()
+        val axes = AndroidGamepadAxisMapping.resolve(raw, available)
         if (!physicalGamepadAxisLogged) {
             physicalGamepadAxisLogged = true
             NativeInputDiagnostics.addRetained(
@@ -4170,16 +4198,14 @@ class NativeStreamClient(
                     "rx=${raw.rx.formatAxis()} ry=${raw.ry.formatAxis()} hatX=${raw.hatX.formatAxis()} hatY=${raw.hatY.formatAxis()}",
             )
         }
-        val hasAnalogL = event.device?.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null ||
-                         event.device?.getMotionRange(MotionEvent.AXIS_BRAKE) != null
+        val hasAnalogL = available.analogLeftTrigger
         val ltRaw = if (hasAnalogL) {
             max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), normalizeTriggerAxis(event.getAxisValue(MotionEvent.AXIS_BRAKE)))
         } else {
             if (physicalLeftTriggerButtonPressed) 1f else 0f
         }
 
-        val hasAnalogR = event.device?.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null ||
-                         event.device?.getMotionRange(MotionEvent.AXIS_GAS) != null
+        val hasAnalogR = available.analogRightTrigger
         val rtRaw = if (hasAnalogR) {
             max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), normalizeTriggerAxis(event.getAxisValue(MotionEvent.AXIS_GAS)))
         } else {
@@ -4223,7 +4249,8 @@ class NativeStreamClient(
             (abs(leftX) > ANALOG_ACTIVITY_THRESHOLD || abs(leftY) > ANALOG_ACTIVITY_THRESHOLD)) {
             setControllerMouseAssistActive(false)
         }
-        val sent = sendBurstLimitedGamepadState(controllerId = controllerId, trackPhysicalStickRelease = true)
+        val sent = sendBurstLimitedGamepadState(controllerId = controllerId, trackPhysicalStickTransitions = true,
+            timing = controllerTiming(event.eventTime, receivedAtMs))
         // Include neutral samples: logging only activity hides stuck axes and failed releases.
         // All string building and extra axis reads are behind the sampling gate.
         val neutralOutput = lastLeftStickX == 0 && lastLeftStickY == 0 && lastRightStickX == 0 &&
@@ -4232,8 +4259,15 @@ class NativeStreamClient(
         NativeInputDiagnostics.controllerSample(
             "controller.motion.$controllerId.${if (neutralOutput) "neutral" else "active"}", history = true,
         ) {
+            if (fireTvTestProfile && nvstTransport != null) {
+                return@controllerSample "physical gamepad motion inputId=${event.deviceId} slot=$controllerId " +
+                    "eventTimeMs=${event.eventTime} deliveryDelayMs=${receivedAtMs - event.eventTime} " +
+                    "neutral=$neutralOutput sendAccepted=$sent"
+            }
             "physical gamepad motion inputId=${event.deviceId} slot=$controllerId " +
                 "eventTimeMs=${event.eventTime} source=0x${event.source.toString(16)} " +
+                "deliveryDelayMs=${(receivedAtMs - event.eventTime).coerceAtLeast(0L)} " +
+                "dispatchMs=${SystemClock.uptimeMillis() - receivedAtMs} historySize=${event.historySize} " +
                 "raw=[${ControllerInputDiagnostics.axes(event)}] " +
                 "resolvedLeft=${axes.leftSource} resolvedRight=${axes.rightSource} hatAsLeft=${axes.hatUsedAsLeftStick} " +
                 "analogTriggers=$hasAnalogL,$hasAnalogR triggerInput=$ltRaw,$rtRaw " +
@@ -4300,6 +4334,7 @@ class NativeStreamClient(
 
     private fun dispatchGamepadKey(event: KeyEvent, keyCode: Int): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
+        val timing = controllerTiming(event.eventTime, SystemClock.uptimeMillis())
         val pressed = event.action == KeyEvent.ACTION_DOWN
         val mask = GamepadButtonMapping.maskForKeyCode(keyCode, controllerActivation = true)
             ?.let(physicalInputSettings::buttonMask)
@@ -4318,7 +4353,7 @@ class NativeStreamClient(
             }
             physicalButtons = if (pressed) physicalButtons or mask else physicalButtons and mask.inv()
             val steamOverlayChordActivated = physicalSteamOverlayChord.update(physicalButtons)
-            val sent = sendCurrentGamepadState(controllerId = activeControllerId)
+            val sent = sendCurrentGamepadState(controllerId = activeControllerId, timing = timing)
             updateGuideAutoRelease(mask, pressed, activeControllerId)
             if (steamOverlayChordActivated) {
                 schedulePhysicalSteamOverlayChordRelease(activeControllerId)
@@ -4344,7 +4379,7 @@ class NativeStreamClient(
                     return true
                 }
                 return if (!hasAnalogTrigger) {
-                    sendCurrentGamepadState(controllerId = activeControllerId)
+                    sendCurrentGamepadState(controllerId = activeControllerId, timing = timing)
                 } else {
                     true
                 }
@@ -4367,7 +4402,7 @@ class NativeStreamClient(
                     return true
                 }
                 return if (!hasAnalogTrigger) {
-                    sendCurrentGamepadState(controllerId = activeControllerId)
+                    sendCurrentGamepadState(controllerId = activeControllerId, timing = timing)
                 } else {
                     true
                 }
@@ -4423,7 +4458,8 @@ class NativeStreamClient(
 
     private fun sendBurstLimitedGamepadState(
         controllerId: Int = if (settings.multiControllerEnabled) 0 else activeControllerId,
-        trackPhysicalStickRelease: Boolean = false,
+        trackPhysicalStickTransitions: Boolean = false,
+        timing: ControllerEventTime? = null,
     ): Boolean {
         if (!canSendInput(partiallyReliable = false, fallbackToReliable = true)) return false
         val state = physicalGamepadStates[controllerId]
@@ -4431,14 +4467,15 @@ class NativeStreamClient(
             val immediate = gamepadStateBurstLimiters[controllerId].offer(
                 controllerId = controllerId,
                 nowMs = SystemClock.elapsedRealtime(),
+                fastMotion = timing != null,
                 hatButtons = state.hatButtons,
                 leftTrigger = state.leftTrigger,
                 rightTrigger = state.rightTrigger,
-                neutralSticks = if (trackPhysicalStickRelease) {
-                    (if (state.leftStickX == 0 && state.leftStickY == 0) 1 else 0) or
-                        (if (state.rightStickX == 0 && state.rightStickY == 0) 2 else 0)
+                neutralSticks = if (trackPhysicalStickTransitions) {
+                    neutralStickMask(state.leftStickX, state.leftStickY, state.rightStickX, state.rightStickY)
                 } else null,
             )
+            pendingEventTimes[controllerId] = if (immediate == null) timing else null
             if (immediate != null) {
                 // The immediate snapshot includes the pending stick state. A later motion sample
                 // must schedule its flush from this new send time, not from the superseded job.
@@ -4449,7 +4486,7 @@ class NativeStreamClient(
             }
             immediate
         }
-        return immediateControllerId?.let(::sendCurrentGamepadState) ?: true
+        return immediateControllerId?.let { sendCurrentGamepadState(it, motion = true, timing = timing) } ?: true
     }
 
     /** Must be called with [gamepadStateBurstLock] held. */
@@ -4464,18 +4501,25 @@ class NativeStreamClient(
                     return@launch
                 }
                 if (waitMs > 0L) delay(waitMs)
+                val timing: ControllerEventTime?
                 val controllerId = synchronized(gamepadStateBurstLock) {
+                    timing = pendingEventTimes[slot]
+                    pendingEventTimes[slot] = null
                     gamepadStateBurstLimiters[slot].flush(SystemClock.elapsedRealtime()).also {
                         gamepadStateBurstFlushJobs[slot] = null
                     }
                 }
-                controllerId?.let(::sendCurrentGamepadState)
+                controllerId?.let { sendCurrentGamepadState(it, motion = true, timing = timing) }
                 return@launch
             }
         }
     }
 
-    private fun sendCurrentGamepadState(controllerId: Int = if (settings.multiControllerEnabled) 0 else activeControllerId): Boolean {
+    private fun sendCurrentGamepadState(
+        controllerId: Int = if (settings.multiControllerEnabled) 0 else activeControllerId,
+        motion: Boolean = false,
+        timing: ControllerEventTime? = null,
+    ): Boolean {
         val partiallyReliable = canSendGamepadPartiallyReliable(controllerId)
         val physical = physicalGamepadStates[controllerId]
         val includeVirtual = !settings.multiControllerEnabled || controllerId == 0
@@ -4517,6 +4561,11 @@ class NativeStreamClient(
             // snapshot is encoded for the reliable channel instead of sending the wrong wrapper.
             fallbackToReliable = !partiallyReliable,
             resultDiagnosticKey = "controller.send.$controllerId",
+            timing = timing,
+            stickSample = if (motion) StickSampleKey(
+                controllerId, bitmap, buttons, leftTrigger, rightTrigger,
+                neutralStickMask(leftStickX, leftStickY, rightStickX, rightStickY), partiallyReliable,
+            ) else null,
         )
         NativeInputDiagnostics.retainThrottled(
             key = "controller.packet.$controllerId",
@@ -4683,8 +4732,10 @@ class NativeStreamClient(
         partiallyReliable: Boolean,
         fallbackToReliable: Boolean,
         resultDiagnosticKey: String? = null,
+        stickSample: StickSampleKey? = null,
+        timing: ControllerEventTime? = null,
     ): Boolean {
-        nvstTransport?.let { return it.sendInput(bytes, partiallyReliable) }
+        nvstTransport?.let { return it.sendInput(bytes, partiallyReliable, stickSample, timing) }
         val queuedChannel = openInputChannel(partiallyReliable, fallbackToReliable)
         if (queuedChannel == null) {
             resultDiagnosticKey?.let { key ->
@@ -4701,6 +4752,17 @@ class NativeStreamClient(
             }
             return false
         }
+        return inputSendQueue.submit(bytes, SystemClock.uptimeMillis(), stickSample, queuedChannel) { packet ->
+            enqueueWebRtcInput(queuedChannel, packet, partiallyReliable, resultDiagnosticKey)
+        }
+    }
+
+    private fun enqueueWebRtcInput(
+        queuedChannel: DataChannel,
+        packet: InputSendQueue.Packet,
+        partiallyReliable: Boolean,
+        resultDiagnosticKey: String?,
+    ): Boolean {
         // A rejected send is a transport failure, not permission to use the UI thread. Keep
         // subsequent packets on this same bounded worker queue even after a send fails.
         val pending = pendingInputSends.incrementAndGet()
@@ -4716,7 +4778,7 @@ class NativeStreamClient(
                 minimumIntervalMs = INPUT_BACKPRESSURE_DIAGNOSTIC_INTERVAL_MS,
             ) {
                 "input dropped senderQueue pending=$pending limit=$MAX_PENDING_INPUT_SENDS " +
-                    "requestedPartial=$partiallyReliable bytes=${bytes.size}"
+                    "requestedPartial=$partiallyReliable bytes=${packet.bytes.size}"
             }
             return false
         }
@@ -4724,10 +4786,11 @@ class NativeStreamClient(
         // state(), bufferedAmount(), and send() can all contend on WebRTC/native locks; keeping
         // the complete sequence on the dedicated sender prevents a slow network/native lock from
         // turning a touch event into an Input dispatching timed out ANR.
-        val queuedAtMs = SystemClock.uptimeMillis()
         inputScope.launch {
             try {
-                sendInputOnWorker(queuedChannel, bytes, partiallyReliable, resultDiagnosticKey, queuedAtMs)
+                if (inputSendQueue.claim(packet)) {
+                    sendInputOnWorker(queuedChannel, packet, partiallyReliable, resultDiagnosticKey)
+                }
             } finally {
                 pendingInputSends.decrementAndGet()
             }
@@ -4760,12 +4823,12 @@ class NativeStreamClient(
 
     private fun sendInputOnWorker(
         channel: DataChannel,
-        bytes: ByteArray,
+        packet: InputSendQueue.Packet,
         partiallyReliable: Boolean,
         resultDiagnosticKey: String?,
-        queuedAtMs: Long,
     ) {
-        val queueDelayMs = (SystemClock.uptimeMillis() - queuedAtMs).coerceAtLeast(0L)
+        val bytes = packet.bytes
+        val queueDelayMs = (SystemClock.uptimeMillis() - packet.queuedAtMs).coerceAtLeast(0L)
         runCatching {
             if (channel.state() != DataChannel.State.OPEN) {
                 resultDiagnosticKey?.let { key ->
@@ -4805,7 +4868,7 @@ class NativeStreamClient(
             val accepted = channel.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes), true))
             resultDiagnosticKey?.let { key ->
                 NativeInputDiagnostics.retainResult(key, accepted) {
-                    "path=worker requestedPartial=$partiallyReliable queueDelayMs=$queueDelayMs"
+                    "path=worker requestedPartial=$partiallyReliable queueDelayMs=$queueDelayMs replaced=${packet.replacements}"
                 }
             }
             if (accepted) {
@@ -4916,7 +4979,7 @@ class NativeStreamClient(
         if (settings.multiControllerEnabled) {
             // The host learns controller presence from the full bitmap in each snapshot.
             // Publish additions and removals even before either player moves a stick.
-            (newlyAssignedSlots + removedControllerSlots.values).distinct().forEach(::sendCurrentGamepadState)
+            (newlyAssignedSlots + removedControllerSlots.values).distinct().forEach { sendCurrentGamepadState(it) }
         }
         updateHapticsAdvertisement(force = connectionChanged)
     }
@@ -5361,6 +5424,8 @@ class NativeStreamClient(
             ry = hasMotionAxis(MotionEvent.AXIS_RY),
             hatX = hasMotionAxis(MotionEvent.AXIS_HAT_X),
             hatY = hasMotionAxis(MotionEvent.AXIS_HAT_Y),
+            analogLeftTrigger = hasMotionAxis(MotionEvent.AXIS_LTRIGGER) || hasMotionAxis(MotionEvent.AXIS_BRAKE),
+            analogRightTrigger = hasMotionAxis(MotionEvent.AXIS_RTRIGGER) || hasMotionAxis(MotionEvent.AXIS_GAS),
         ).also { availability ->
             if (cacheKey >= 0) {
                 controllerAxisAvailability[cacheKey] = availability
@@ -5420,7 +5485,6 @@ class NativeStreamClient(
         private const val INPUT_BACKPRESSURE_DIAGNOSTIC_INTERVAL_MS = 1_000L
         private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 8L
         private const val NATIVE_TOUCH_MOVE_MIN_SEND_INTERVAL_MS = 8L
-        private const val GAMEPAD_STATE_MIN_SEND_INTERVAL_MS = 16L
         private const val MAX_PENDING_INPUT_SENDS = 256
         // State inputs are superseded by newer packets, so they are dropped well before the queue
         // can grow into lag; one-shot critical events keep the generous reliable threshold.
@@ -5431,7 +5495,8 @@ class NativeStreamClient(
     private fun normalizeToInt16(value: Float): Int = (value.coerceIn(-1f, 1f) * 32767).roundToInt().coerceIn(-32768, 32767)
     private fun normalizeToUint8(value: Float): Int = (value.coerceIn(0f, 1f) * 255).roundToInt().coerceIn(0, 255)
     private fun normalizeTriggerAxis(value: Float): Float = if (value < 0f) ((value + 1f) / 2f).coerceIn(0f, 1f) else value.coerceIn(0f, 1f)
-    private fun Float.formatAxis(): String = String.format(Locale.US, "%.3f", this)
+    // Avoid constructing a locale Formatter for each sampled stick axis on the UI thread.
+    private fun Float.formatAxis(): String = if (fireTvTestProfile) toString() else String.format(Locale.US, "%.3f", this)
 }
 
 open class SimpleSdpObserver : SdpObserver {
