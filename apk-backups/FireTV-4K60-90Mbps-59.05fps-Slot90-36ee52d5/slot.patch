@@ -1,0 +1,219 @@
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
+@@ -50,10 +50,13 @@
+         private set
+ 
+     private var timelineStartNs = 0L
++    var reclaimedSlot = false
++        private set
+     var latchAdvanced = false
+         private set
+ 
+     fun next(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh? = null, lateVsyncNs: Long = 0L): Long {
++        reclaimedSlot = false
+         latchAdvanced = false
+         if (mode == SurfacePresentationMode.Immediate) return nowNs
+         if (adaptive || mode == SurfacePresentationMode.DisplaySync) {
+@@ -149,6 +152,7 @@
+                 else -> aligned
+             }
+         }
++        val previousPrediction = expectedVsyncNs
+         lastSlotNs = slot
+         if (!adaptive) return slot.coerceIn(nowNs, nowNs + period * 3 / 2)
+         if (buffered) {
+@@ -186,14 +190,37 @@
+                 // Preserve the unmodified clock as the lower bound for
+                 // the next output, including a second buffer in this slot.
+                 lastTargetNs = normal
++                // Use an unoccupied preceding refresh only if it still has
++                // at least one period until scanout. Keep the original
++                // schedule as a ceiling. A subsequent shared slot consumes
++                // the spare tick without delaying either buffer.
++                val lead = slot - nowNs
++                val rebound = deviation in (period / 2) until period && lead + deviation > 2 * period + period / 16
++                if (fireTvNvst && !restart && previousPrediction > 0L &&
++                    expectedVsyncNs - previousPrediction >= period * 15 / 8 &&
++                    (lead >= period * 13 / 8 || (rebound && lead >= period * 3 / 2)) &&
++                    kotlin.math.abs((slot - next + period / 2) % period - period / 2) <= period / 32) {
++                    expectedVsyncNs -= period
++                    reclaimedSlot = true
++                }
+                 val release = if (fireTvNvst && !restart && lateVsyncNs > timelineStartNs)
+                     protectLatch(normal, earliest, slot, next, nowNs, period, lateVsyncNs)
+                 else normal
+-                latchAdvanced = release < normal
++                latchAdvanced = !reclaimedSlot && release < normal
+                 // A clipped release never used the full advance. Avoid carrying
+                 // a fictitious shift into the next frame after a stall.
+                 previousAdvanceNs = if (fireTvNvst) minOf(releaseAdvance, (slot - lastTargetNs).coerceAtLeast(0L))
+                     else advance
++                if (reclaimedSlot) return slot - period - period / 3
++                // A tightening callback can miss before the batched render
++                // listener reacts. Give it up to another 1/32 tick, keeping
++                // the same guards as sustained late feedback.
++                if (fireTvNvst && !restart && deviation > period / 16 &&
++                    slot - nowNs in (period * 5 / 8) until period) {
++                    val earlier = guardedTarget(normal, earliest, slot, next, period, period / 32)
++                    latchAdvanced = latchAdvanced || earlier < normal
++                    return minOf(release, earlier)
++                }
+                 return release
+             }
+             return slot
+@@ -214,6 +241,11 @@
+         // Expire six ticks after the last confirmed late slot, tapering over four. Delayed
+         // reports expire relative to the original slot, not listener delivery.
+         val budget = minOf(period / 16, (6 * period - age) / 64)
++        return guardedTarget(normal, earliest, slot, next, period, budget)
++    }
++
++    private fun guardedTarget(normal: Long, earliest: Long, slot: Long, next: Long,
++                              period: Long, budget: Long): Long {
+         // Keep at least 1/8 tick clear of the preceding refresh on BOTH
+         // the filtered and sampled grids. A phase disagreement can veto
+         // the adjustment but must never postpone an existing release.
+@@ -297,6 +329,7 @@
+     }
+ 
+     fun reset() {
++        reclaimedSlot = false
+         latchAdvanced = false
+         timelineStartNs = 0L
+         reserveUntilNs = 0L
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/NvstVideoPipeline.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstVideoPipeline.kt
+@@ -13,7 +13,7 @@
+         incoming, discontinuity, keyWait, accepted, rejected, queued, output, decoded,
+         texture, submitted, discarded, rendered, stale, flushed, starts, unmatched,
+         ptsGaps, arrivalGaps, outputGaps, targetGaps, renderGaps, immediate, listenerError,
+-        vsyncMatched, vsyncEarly, vsyncLate, vsyncUnmatched, vsyncAdjusted, vsyncRawLate, extendedLead, shortLead, sharedSlots, latchAdvances,
++        vsyncMatched, vsyncEarly, vsyncLate, vsyncUnmatched, vsyncAdjusted, vsyncRawLate, extendedLead, shortLead, sharedSlots, latchAdvances, reclaimedSlots, releaseTraceOverflow,
+         callbackWaitUs, inputCallUs, outputWithLaterInput, boostStarts, boostReapplies, bufferIdrs, bufferRestarts,
+         retiredInputs, queueRestarts,
+         cadencePairs, cadenceResets, rtpSpanUs, arrivalSpanUs, slowRtp, slowArrival,
+@@ -91,7 +91,38 @@
+         spacing(Count.outputGaps, nowNs)
+     }
+ 
+-    @Synchronized fun submitted(targetNs: Long, nowNs: Long, periodNs: Long = 0L, vsyncNs: Long = 0L) {
++    // Fire TV timing only. Copy at report cadence, format outside the codec lock.
++    private val releases = LongArray(96 * 4)
++    private var used = 0
++
++    fun drainReleases(emit: (String) -> Unit) {
++        val batch = synchronized(this) {
++            if (used == 0) return
++            releases.copyOf(used).also { used = 0 }
++        }
++        // Keep each message below logcat's payload limit, even at 19 digits.
++        for (start in batch.indices step 40 * 4) {
++            emit(buildString {
++                append("releaseNs=").append(startNs)
++                for (i in start until minOf(start + 160, batch.size) step 4) {
++                    append(' ').append(batch[i]).append(',').append(batch[i+1])
++                    append(',').append(batch[i+2]).append(',').append(batch[i+3])
++                }
++            })
++        }
++    }
++
++    @Synchronized fun submitted(targetNs: Long, nowNs: Long, periodNs: Long = 0L, vsyncNs: Long = 0L,
++                                completedNs: Long = 0L, reclaimed: Boolean = false) {
++        if (reclaimed) counts[Count.reclaimedSlots.ordinal]++
++        if (completedNs > 0L) {
++            if (used < releases.size) {
++                releases[used++] = targetNs
++                releases[used++] = vsyncNs
++                releases[used++] = nowNs
++                releases[used++] = completedNs
++            } else counts[Count.releaseTraceOverflow.ordinal]++
++        }
+         if (periodNs > 0 && vsyncNs > 0) {
+             if (targetNs - nowNs < periodNs) counts[Count.shortLead.ordinal]++
+             if (previousVsyncNs > 0 && kotlin.math.abs(vsyncNs - previousVsyncNs) < periodNs / 2) {
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/MediaCodecSurfaceVideoDecoder.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/MediaCodecSurfaceVideoDecoder.kt
+@@ -340,7 +340,9 @@
+                                     } else {
+                                         decoder.releaseOutputBuffer(index, target)
+                                     }
+-                                    pipeline?.submitted(target, now, refresh?.periodNs ?: 0L, presentationClock.expectedVsyncNs)
++                                    pipeline?.submitted(target, now, refresh?.periodNs ?: 0L, presentationClock.expectedVsyncNs,
++                                        if (fireTvNvst && fps == 60 && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync)
++                                            System.nanoTime() else 0L, presentationClock.reclaimedSlot)
+                                     if (renderTiming != null && target - now > 1_500_000_000L / fps.coerceAtLeast(1)) {
+                                         pipeline?.count(Count.extendedLead)
+                                     }
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
+@@ -365,6 +365,7 @@
+             val network = parseNvstNetworkMetrics(detail)
+             inputTiming?.takeReport()?.let { android.util.Log.i("OpenNOWInputTiming", it) }
+             pipeline?.let {
++                it.drainReleases { batch -> android.util.Log.i("OpenNOWRelease", batch) }
+                 val finalized = session.finalizedStreamingFeatures
+                 android.util.Log.i("OpenNOWPipeline", it.report(network) +
+                     " requestedColor=${settings.colorQuality} hdr=${settings.hdrEnabled}" +
+--- a/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
+@@ -5,6 +5,35 @@
+ import org.junit.Test
+ 
+ class SurfacePresentationClockTest {
++    @Test fun latePairReclaimsSpareTickBeforeEarlyPartner() {
++        val p = 16_683_350L
++        val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
++        var last = 0L
++        repeat(10) { i ->
++            val phase = when (i) {
++                2, 6 -> 95
++                7 -> 15
++                else -> 40
++            }
++            val now = i * p + p * phase / 100
++            val release = clock.next(i * p, now, DisplayRefresh(i * p, p))
++            assertEquals((i + 2) * p, clock.expectedVsyncNs)
++            assertEquals(i == 6, clock.reclaimedSlot)
++            assertTrue(release in maxOf(now, last)..(now + 2 * p))
++            last = release
++        }
++    }
++
++    @Test fun tighteningCallbackAdvancesEligibilityWithinGuard() {
++        val p = 16_683_350L
++        val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
++        clock.next(0, p / 2, DisplayRefresh(0, p))
++        val target = clock.next(p, p + 7 * p / 10, DisplayRefresh(p, p))
++        assertEquals(3 * p, clock.expectedVsyncNs)
++        assertTrue(clock.latchAdvanced)
++        assertEquals(3 * p - p / 2 - p / 3 - p / 32, target)
++    }
++
+     @Test fun lateFeedbackOnlyAdvancesShortReleasesAndExpires() {
+         val p = 16_683_350L
+         val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+--- a/android/app/src/test/java/com/opencloudgaming/opennow/NvstVideoPipelineTest.kt
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/NvstVideoPipelineTest.kt
+@@ -4,6 +4,21 @@
+ import org.junit.Test
+ 
+ class NvstVideoPipelineTest {
++    @Test fun releaseTraceIsBoundedAndPreservesRepeatedTargets() {
++        val trace = NvstVideoPipeline(60)
++        repeat(97) { trace.submitted(100, it.toLong(), 16L, 110L, 99L, it == 1) }
++        val log = mutableListOf<String>()
++        trace.drainReleases { log.add(it) }
++        trace.drainReleases { fail("duplicate release batch") }
++        assertEquals(3, log.size)
++        val samples = log.flatMap { it.split(" ").drop(1) }
++        assertEquals(96, samples.size)
++        assertEquals("100,110,95,99", samples.last())
++        val row = trace.report(parseNvstNetworkMetrics("1,0,32,0"))
++        assertTrue(row.contains(" releaseTraceOverflow=1 "))
++        assertTrue(row.contains(" reclaimedSlots=1 "))
++    }
++
+     @Test fun onlyAdjacentLateSlotsEnableCorrectionUntilRecovery() {
+         val p = 16_683_350L
+         val timing = SurfaceRenderTiming(NvstVideoPipeline(60), 60, "AFTKRT", 30, "OMX.MTK.VIDEO.DECODER.HEVC")

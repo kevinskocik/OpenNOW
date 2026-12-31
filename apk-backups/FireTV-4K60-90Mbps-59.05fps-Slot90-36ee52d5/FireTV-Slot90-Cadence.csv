@@ -1,0 +1,4 @@
+build,frames,medianMs,p95Ms,p99Ms,gapsOver25Ms,gapsOver42Ms,maxMs
+SmoothInput90,7168,16.684,16.877,33.189,78,1,50.032
+Selective90,7122,16.684,16.913,33.36,125,0,35.522
+Slot90,7143,16.684,16.885,33.345,108,1,50.046

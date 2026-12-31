@@ -1,0 +1,33 @@
+coverage 1 120 1.0178 0
+audio 27 {('yes', '0x0000004d', 52)} {(1, 0, 0)}
+{'build': 'Slot90', 'seconds': 120.97318, 'assembledFPS': 59.9885, 'incomingFPS': 59.9885, 'acceptedFPS': 59.9885, 'queuedFPS': 59.9885, 'outputFPS': 59.99677, 'decodedFPS': 59.99677, 'submittedFPS': 59.99677, 'renderedFPS': 59.99677, 'displayedFPS': 59.04614, 'vsyncEarly': 116, 'expected': 904900, 'packets': 904900, 'firstPacketGaps': 51, 'assemblyGaps': 53, 'assembled': 7257, 'incoming': 7257, 'keyWait': 0, 'recoveries': 0, 'discontinuity': 0, 'rejected': 0, 'stale': 0, 'queued': 7257, 'output': 7258, 'submitted': 7258, 'displayed': 7143, 'discarded': 0, 'backpressure': 0, 'starts': 0, 'texture': 0, 'bufferRestarts': 0, 'sharedSlots': 26, 'vsyncLate': 200, 'vsyncMatched': 7258, 'ptsGaps': 4, 'arrivalGaps': 50, 'outputGaps': 103, 'boostStarts': 0, 'flushed': 0, 'bufferIdrs': 0, 'retiredInputs': 0, 'queueRestarts': 0, 'audioPackets': 24261, 'audioFeedGaps': 12, 'audioDiscontinuities': 0, 'audioUnderrunEvents': 0, 'audioDroppedBytes': 0, 'audioDroppedOpus': 0, 'audioSilenceFrames': 0, 'audioSlowWrites': 1, 'audioShortWrites': 10688, 'audioWorkerGaps': 0, 'immediate': 7, 'outputWithLaterInput': 101, 'renderGaps': 206, 'vsyncUnmatched': 0, 'queueUs': 233.82679, 'codecUs': 8903.51281, 'leadUs': 19268.63185, 'assemblyUs': 12709.79454, 'ping': 24.83333, 'pingMax': 37, 'deficit': 0.0, 'lateVsyncPct': 2.75558, 'silenceMs': 0.0, 'discardedPCMms': 0.0, 'System CPU %': 58.55297, 'OpenNOW CPU %': 21.61049, 'Ethernet Mbps': 80.28881, 'Longest display gap ms': 50.04554, 'UDP receive buffer errors': 0, 'Video socket drops': 0, 'ethernetDrops': 0, 'udpErrors': 0, 'Post submission loss %': 1.58446, 'Packet deficit %': 0.0, 'AAudio XRun delta': 0, 'audio backend': 'MMAP', 'gapsOver42ms': 1, 'missed per min': 57.03743, 'audioFeedGaps per min': 5.95173, 'sharedSlots per min': 12.89542, 'arrivalGaps per min': 24.79888, 'outputGaps per min': 51.0857, 'Android dispatch ms': 2.18185, 'Event to NVST ms': 3.02682, 'Event to NVST max ms': 42.539, 'NVST events': 3831, 'Next DTLS write proxy ms': 3.29959, 'Native queue ms': 0.32773, 'readyCount': 7143, 'readyToDisplayMs': 28.1768, 'readyP95Ms': 37.38806, 'reclaimedSlots': 2, 'releaseTraceOverflow': 0, 'latchAdvances': 373}
+clusters [(0.25, (5, 57.291)), (1, (10, 74.008)), (5, (20, 74.008))]
+regular 107 longest [(50.046, 34.99), (34.854, 78.66), (33.778, 9.14), (33.753, 45.76), (33.593, 38.22), (33.566, 35.05)]
+first/end [('starts', '2', '2'), ('queueRestarts', '0', '0'), ('bufferRestarts', '0', '0'), ('audioUnderrunEvents', '52', '52'), ('audioSilenceFrames', '9264', '9264'), ('audioDroppedBytes', '0', '0')]
+media 107 {('3840x2160', 'H265')} 67.98568224299066
+window 59.31665 238.22479 8996.69383 20213.01817 2.1464 8 70 0.0 37 59.24487 3.1319
+window 58.5988 239.24449 9096.14821 18588.84132 3.74862 7 117 0.0 33 59.68297 3.07743
+window 58.96023 230.66133 8960.20397 18266.90243 3.0871 4 118 0.0 32 58.41701 2.91978
+window 59.30917 227.16271 8560.60728 20005.50524 2.04082 7 68 0.0 30 56.84471 2.98655
+SmoothInput90 78 28 (9, 106.852)
+Selective90 125 66 (11, 119.4564)
+Slot90 108 52 (10, 74.0082)
+half 0 58.95775 59.46469 21.7911 15 1 2.94685 30 55 9046.40733 2.24236 3.10357 38.822 4405 0.0 0.0
+gaps 59
+half 60 59.13462 57.63459 21.42857 11 0 2.5641 21 48 8760.46071 2.12433 2.95145 42.539 6283 0.0 0.0
+gaps 49
+dispatch 41
+profile {'Profile: res=3840x2160 aspect=16:9 fps=60 bitrate=90 codec=H265 color=EightBit420 hdr=false l4s=false nvst=true browser=false sharp=false\n'}
+deficits [(0, 0), (-1, 0)]
+adjusted intervals 85
+late 0 107 3631 187 8
+late 60 93 3627 186 4
+long 34 50.045538 2 3 3 1 8 14341
+trace 7258 Counter({'matched': 7129, 'unmatched': 103, 'ambiguous': 26}) late/early actual Counter({0: 7056, 1: 73})
+release duration 0.4260529560484982
+shared Counter({'ambiguous': 26, 'unmatched': 13, 'matched': 13})
+gap reasons Counter({'intervening other': 68, 'adjacent': 28, 'skipped target': 9, 'unknown': 3})
+unmatched median lead, duration, fraction below one period 5.563686 0.300462 90 103
+matched median lead, duration, fraction below one period 19.6152 0.265 1857 7129
+long gap release details [(-66.8, 16.68, 'matched', 0.08), (-50.2, 15.69, 'matched', 0.11), (-16.8, 3.67, 'matched', 16.79), (-0.1, 5.92, 'unmatched', '-'), (16.6, 6.82, 'matched', 0.14)]
+missing after late 20
