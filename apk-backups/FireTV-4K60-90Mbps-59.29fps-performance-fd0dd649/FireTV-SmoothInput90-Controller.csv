@@ -1,0 +1,4 @@
+build,dispatchMaxMs,workerMaxMs,toJniOver16Pct,queueOver4Pct,queueMaxMs
+Repeat90,36,7,0.667,1.561,49.345
+Startup90,33,6,0.389,1.181,24.789
+SmoothInput90,34,6,0.672,0.584,9.631

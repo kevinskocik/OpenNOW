@@ -1,0 +1,138 @@
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/MainActivity.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/MainActivity.kt
+@@ -579,15 +579,23 @@
+             // Keep window transactions off the controller event's critical path.
+             // The menu and stream lifecycle still enforce their own transitions.
+             val decor = window.decorView
++            // The periodic watchdog still covers focus changes. Avoid posting
++            // main-loop work on every input tick when both bars are hidden.
++            if (streamPanelExpanded || !streamBarsNeedHiding()) return
+             decor.post {
+                 if (!streamSystemUiActive || streamPanelExpanded || !decor.isAttachedToWindow) return@post
+-                val insets = decor.rootWindowInsets
+-                if (insets == null || insets.isVisible(WindowInsets.Type.statusBars()) ||
+-                    insets.isVisible(WindowInsets.Type.navigationBars())) applyStreamSystemBars(active = true)
++                if (streamBarsNeedHiding()) applyStreamSystemBars(active = true)
+             }
+             return
+         }
+         applyStreamSystemBars(active = true)
++    }
++
++    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
++    private fun streamBarsNeedHiding(): Boolean {
++        val insets = window.decorView.rootWindowInsets ?: return true
++        return insets.isVisible(WindowInsets.Type.statusBars()) ||
++            insets.isVisible(WindowInsets.Type.navigationBars())
+     }
+ 
+     private fun updateControllerDispatch() {
+@@ -751,7 +759,15 @@
+         streamSystemUiEnforcerJob = lifecycleScope.launch {
+             while (streamSystemUiActive) {
+                 delay(STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS)
+-                if (deferStreamBars) updateControllerDispatch()
++                if (deferStreamBars) {
++                    updateControllerDispatch()
++                    // The input path already checks both bars while playing.
++                    // Retain the full watchdog when idle or using pointer lock.
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
++                        !externalMousePointerCaptureEnabled &&
++                        SystemClock.uptimeMillis() - lastStreamSystemUiInputReapplyMs < STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS &&
++                        !streamBarsNeedHiding()) continue
++                }
+                 val navigationBarsVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                     window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.navigationBars()) == true
+                 } else {
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
+@@ -242,6 +242,9 @@
+     private val inputWorker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+         ArrayBlockingQueue(128), { task -> Thread({
+             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
++            if (fastPath) runCatching {
++                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
++            }
+             task.run()
+         }, "OpenNOW-NVST-input") }, ThreadPoolExecutor.AbortPolicy())
+ 
+@@ -317,11 +320,32 @@
+         }
+     }
+ 
++    // The native bundle owns the input command queue. Its Rust thread name
++    // is truncated by Linux to 15 bytes. The separate Mjolnir video worker
++    // must keep its current scheduling. Resolve once, off the input path.
++    private fun prioritizeFireTvInputBundle() {
++        runCatching {
++            val tasks = java.io.File("/proc/self/task").listFiles() ?: return
++            val bundle = tasks.singleOrNull { task ->
++                runCatching { task.resolve("comm").readText().trim() }.getOrNull() == "opennow-nvst-vi"
++            } ?: return
++            val tid = bundle.name.toInt()
++            val priority = android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY
++            if (!stopped && android.os.Process.getThreadPriority(tid) > priority) {
++                android.os.Process.setThreadPriority(tid, priority)
++                android.util.Log.i("OpenNOWInputTiming", "Input bundle priority=${android.os.Process.getThreadPriority(tid)}")
++            }
++        }.onFailure { android.util.Log.w("OpenNOWInputTiming", "Bundle priority unchanged", it) }
++    }
++
+     @Keep fun onNativeEvent(kind: String, detail: String) {
+         if (stopped) return
+         if (kind == "stage") NativeInputDiagnostics.add(detail)
+         when (kind) {
+-            "input-ready" -> inputReady = true
++            "input-ready" -> {
++                if (fastPath && !inputReady) prioritizeFireTvInputBundle()
++                inputReady = true
++            }
+             "input-unavailable", "error" -> {
+                 inputReady = false
+                 inputSendQueue.reset()
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
+@@ -166,9 +166,16 @@
+                 // Leave 1/6 tick between the previous refresh and eligibility.
+                 // Slew back over subsequent frames to avoid a sudden release
+                 // interval jump as callbacks alternate across the threshold.
+-                val releaseAdvance = if (fireTvNvst && !restart && slot - nowNs < period) {
+-                    period / 3
+-                } else advance
++                val releaseAdvance = when {
++                    !fireTvNvst || restart -> advance
++                    slot - nowNs < period -> period / 3
++                    // Stable output near the midpoint can still miss the
++                    // compositor latch. Move eligibility up by at most 1/16
++                    // tick without changing the slot or buffering a frame.
++                    kotlin.math.abs(deviation) <= period / 16 && slot - nowNs <= period + period / 32 ->
++                        maxOf(advance, period * 3 / 16)
++                    else -> advance
++                }
+                 lastTargetNs = maxOf(earliest, slot - releaseAdvance)
+                 // A clipped release never used the full advance. Avoid carrying
+                 // a fictitious shift into the next frame after a stall.
+--- a/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
+@@ -5,6 +5,21 @@
+ import org.junit.Test
+ 
+ class SurfacePresentationClockTest {
++    @Test fun stableFireTvOutputImprovesLatchMarginWithinTheSameRefresh() {
++        val p = 16_683_350L
++        val tuned = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
++        val reference = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync)
++        repeat(60) { i ->
++            val now = i * p + p / 2
++            val refresh = DisplayRefresh(i * p, p)
++            val old = reference.next(i * p, now, refresh)
++            val release = tuned.next(i * p, now, refresh)
++            assertEquals(reference.expectedVsyncNs, tuned.expectedVsyncNs)
++            assertTrue(release in now..old)
++            if (i > 0) assertEquals(p * 3 / 16 - p / 8, old - release)
++        }
++    }
++
+     @Test fun smallEarlyCrossingKeepsOneDistinctSlotWithoutExtendingTheHorizon() {
+         val p = 16_666_660L
+         val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)

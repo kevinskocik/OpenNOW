@@ -50,7 +50,7 @@ def rows(lines, segments):
         for key, value in data.items():
             if key in ("sessionNs", "timeNs"):
                 continue
-            if key in COLOR_FIELDS or key in ("jitterMs", "lossPct", "pingMs", "maxQueueUs", "maxCodecUs", "audioPeakPendingBytes"):
+            if key in COLOR_FIELDS or key in ("lastQueueRestart", "jitterMs", "lossPct", "pingMs", "maxQueueUs", "maxCodecUs", "audioPeakPendingBytes"):
                 row[key] = value
             elif key in older:
                 row[key] = int(value) - int(older[key])

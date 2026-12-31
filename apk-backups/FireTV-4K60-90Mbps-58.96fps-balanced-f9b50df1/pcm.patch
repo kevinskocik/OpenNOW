@@ -1,0 +1,208 @@
+--- /dev/null
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/NvstPlaybackBufferTest.kt
+@@ -0,0 +1,57 @@
++package com.opencloudgaming.opennow
++
++import java.nio.ByteBuffer
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NvstPlaybackBufferTest {
++    private fun frames(vararg values: Int) = ByteBuffer.allocate(values.size * 4).apply {
++        values.forEach { putInt(it) }
++        flip()
++    }
++
++    @Test fun overflowTrimsOnlyTheExcessOfAPartiallyConsumedPacket() {
++        val buffer = NvstPlaybackBuffer(20)
++        assertFalse(buffer.append(frames(1, 2, 3, 4, 5)))
++        assertEquals(1, buffer.readable.int)
++        assertTrue(buffer.append(frames(6, 7)))
++        assertEquals(4L, buffer.droppedBytes)
++        assertEquals(20, buffer.size)
++        assertEquals(listOf(3, 4, 5, 6, 7), List(5) { buffer.readable.int })
++    }
++
++    @Test fun partialWritesPreserveOrderAcrossCompaction() {
++        val buffer = NvstPlaybackBuffer(12)
++        assertFalse(buffer.append(frames(0, 1)))
++        repeat(100) {
++            assertEquals(it, buffer.readable.int)
++            assertFalse(buffer.append(frames(it + 2)))
++        }
++        assertEquals(100, buffer.readable.int)
++        assertEquals(101, buffer.readable.int)
++        assertEquals(0, buffer.size)
++        assertEquals(0L, buffer.droppedBytes)
++    }
++
++    @Test fun overflowDropsOnlyExcessFramesEvenForOversizedPackets() {
++        val buffer = NvstPlaybackBuffer(12)
++        buffer.append(frames(0, 1, 2))
++        assertTrue(buffer.append(frames(3)))
++        assertEquals(4L, buffer.droppedBytes)
++        assertEquals(1, buffer.readable.int)
++        assertTrue(buffer.append(frames(4, 5, 6, 7)))
++        assertEquals(16L, buffer.droppedBytes)
++        assertEquals(12, buffer.peakBytes)
++        assertEquals(listOf(5, 6, 7), List(3) { buffer.readable.int })
++    }
++
++    @Test fun headroomGrowsOnlyAfterRepeatedUnderrunsAndHonorsDeviceMinimum() {
++        assertEquals(960, nvstTrackFrames(960, 0))
++        assertEquals(960, nvstTrackFrames(960, 1))
++        assertEquals(1440, nvstTrackFrames(960, 2))
++        assertEquals(2880, nvstTrackFrames(2400, 337))
++        assertEquals(4096, nvstTrackFrames(4096, 337))
++    }
++}
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/NvstAudioOutput.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstAudioOutput.kt
+@@ -9,7 +9,6 @@
+ import java.nio.ByteBuffer
+ import java.nio.ByteOrder
+ 
+-private const val NVST_AUDIO_PENDING_LIMIT_BYTES = 19_200
+ private const val NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS = 5_000L
+ 
+ /** Android's Opus decoder; partial writes retain PCM within a bounded 100 ms queue. */
+@@ -35,12 +34,11 @@
+     private var lastPacketNs = 0L
+     private var previousXruns = 0
+     private val info = MediaCodec.BufferInfo()
+-    private val pending = java.util.ArrayDeque<ByteBuffer>()
+-    private val buffers = MediaBufferPool(direct = true, maxBytes = NVST_AUDIO_PENDING_LIMIT_BYTES)
++    private val pending = NvstPlaybackBuffer()
+     private var timing: NvstAudioTiming? = null
+-    private var pendingBytes = 0
+-    private var peakPendingBytes = 0
+-    private var droppedPcmBytes = 0L
++    private val pendingBytes get() = pending.size
++    private val peakPendingBytes get() = pending.peakBytes
++    private val droppedPcmBytes get() = pending.droppedBytes
+     private var droppedOpusPackets = 0L
+     private var lastPressureLoggedAtMs = -NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS
+     private var appliedMute: Boolean? = null
+@@ -187,7 +185,7 @@
+         if (ptsNs != null) lastPacketNs = now
+         // Keep MMAP alive during a break in packet delivery. Only bridge
+         // missing playback time with silence. Real queued PCM always wins.
+-        if (started && pending.isEmpty() && (refillPending || gapNs >= 15_000_000L)) bridgeGap()
++        if (started && pendingBytes == 0 && (refillPending || gapNs >= 15_000_000L)) bridgeGap()
+         if (stats.observe(now, ptsNs, contiguous)) {
+             val underruns = runCatching { underruns() }.getOrDefault(-1)
+             // XRuns count missed bursts, not failed devices. A healthy
+@@ -195,7 +193,7 @@
+             // Preserve the retry budget for failed or stalled output.
+             if (started && underruns - lastReportXruns >= 24) {
+                 gapBursts++
+-                if (pending.isEmpty()) bridgeGap()
++                if (pendingBytes == 0) bridgeGap()
+             }
+             if (underruns >= 0) lastReportXruns = underruns
+             if (track != null || stream != 0L) {
+@@ -251,7 +249,7 @@
+         // Only during active playback. At 90 ms queued, try to move the
+         // oldest samples to the device before accepting another PCM burst.
+         // Keep the 100 ms cap and never wait for the mixer.
+-        if (started && pendingBytes + pcm.remaining() >= NVST_AUDIO_PENDING_LIMIT_BYTES * 9 / 10 &&
++        if (started && pendingBytes + pcm.remaining() >= pending.limitBytes * 9 / 10 &&
+             reserve?.expandForPressure() == true) {
+             resize(baseFrames + NvstAudioReserve.MAX_EXTRA)
+             drainPcm()
+@@ -296,41 +294,16 @@
+     private fun consumePcm(pcm: ByteBuffer) {
+         if (!pcm.hasRemaining()) return
+         runCatching { recordingAudio(pcm.duplicate()) }
+-        if (pending.isEmpty() && (started || track != null)) writePcm(pcm)
+-        if (pcm.hasRemaining()) {
+-            // A stalled output cannot retain unbounded audio or block the video worker.
+-            val previousDroppedBytes = droppedPcmBytes
+-            while (pending.isNotEmpty() && pendingBytes + pcm.remaining() > NVST_AUDIO_PENDING_LIMIT_BYTES) {
+-                val dropped = pending.removeFirst()
+-                val droppedBytes = dropped.remaining()
+-                buffers.recycle(dropped)
+-                pendingBytes -= droppedBytes
+-                droppedPcmBytes += droppedBytes
+-            }
+-            if (pcm.remaining() <= NVST_AUDIO_PENDING_LIMIT_BYTES) {
+-                val retained = buffers.copy(pcm)
+-                pendingBytes += retained.remaining()
+-                peakPendingBytes = maxOf(peakPendingBytes, pendingBytes)
+-                pending.addLast(retained)
+-            } else {
+-                droppedPcmBytes += pcm.remaining()
+-            }
+-            if (droppedPcmBytes != previousDroppedBytes) {
+-                recordPressure("pcm-queue-overflow")
+-            }
+-        }
++        if (pendingBytes == 0 && (started || track != null)) writePcm(pcm)
++        // Keep the newest 100 ms, trimming only excess stereo frames.
++        if (pcm.hasRemaining() && pending.append(pcm)) recordPressure("pcm-queue-overflow")
+     }
+ 
+     private fun drainPcm() {
+-        if (pending.isEmpty() || !prepareOutput()) return
+-        while (pending.isNotEmpty()) {
+-            val pcm = pending.first()
+-            val written = writePcm(pcm)
+-            if (written <= 0) return
+-            pendingBytes -= written
+-            if (pcm.hasRemaining()) return
+-            buffers.recycle(pending.removeFirst())
+-        }
++        if (pendingBytes == 0 || !prepareOutput()) return
++        // Both writers advance the direct buffer by the bytes actually
++        // accepted. Leave a partial tail queued until the next worker tick.
++        writePcm(pending.readable)
+     }
+ 
+     private fun writeToDevice(pcm: ByteBuffer): Int {
+--- /dev/null
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstPlaybackBuffer.kt
+@@ -0,0 +1,42 @@
++package com.opencloudgaming.opennow
++
++import java.nio.ByteBuffer
++
++/** 48 kHz, stereo PCM16. Keep only the latest 100 ms when the route stalls. */
++internal class NvstPlaybackBuffer(val limitBytes: Int = 19_200) {
++    // Spare tail space avoids compacting on every packet when nearly full.
++    val readable: ByteBuffer = ByteBuffer.allocateDirect(limitBytes * 2).apply { limit(0) }
++    val size get() = readable.remaining()
++    var peakBytes = 0
++        private set
++    var droppedBytes = 0L
++        private set
++
++    fun append(pcm: ByteBuffer): Boolean {
++        val excess = (size + pcm.remaining() - limitBytes).coerceAtLeast(0)
++        if (excess > 0) {
++            droppedBytes += excess
++            val queued = minOf(size, excess)
++            readable.position(readable.position() + queued)
++            pcm.position(pcm.position() + excess - queued)
++        }
++        if (readable.capacity() - readable.limit() < pcm.remaining()) {
++            readable.compact()
++            readable.flip()
++        }
++        val start = readable.position()
++        readable.position(readable.limit())
++        readable.limit(readable.capacity())
++        readable.put(pcm)
++        readable.flip()
++        readable.position(start)
++        peakBytes = maxOf(peakBytes, size)
++        return excess > 0
++    }
++}
++
++internal const val NVST_MAX_TRACK_FRAMES = 2880
++
++/** Ignore a single startup underrun. Grow by 10 ms per additional underrun, up to 60 ms. */
++internal fun nvstTrackFrames(initialFrames: Int, underruns: Int): Int =
++    maxOf(initialFrames, minOf(NVST_MAX_TRACK_FRAMES, initialFrames + 480 * (underruns.coerceIn(1, 5) - 1)))

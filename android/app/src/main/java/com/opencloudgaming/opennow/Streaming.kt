@@ -1170,6 +1170,7 @@ class NativeStreamClient(
             return false
         }
         if (NativeStreamInputRouter.shouldRouteKeyAsGamepad(controllerInput, controllerKeyCode)) {
+            lastControllerDispatchMs = receivedAtMs
             val handled = dispatchGamepadKey(event, controllerKeyCode)
             recordControllerKey(event, controllerKeyCode, receivedAtMs, ready = true, routed = true, handled = handled)
             if (handled) return true
@@ -3615,6 +3616,8 @@ class NativeStreamClient(
         }
     }
 
+    private var lastControllerDispatchMs = -100L
+
     private fun startGamepadKeepalive() {
         gamepadKeepaliveJob?.cancel()
         gamepadKeepaliveJob = scope.launch {
@@ -3632,7 +3635,14 @@ class NativeStreamClient(
                 while (true) {
                     delay(100L)
                     connectedScanCountdown -= 1
-                    if (connectedScanCountdown <= 0) {
+                    // Yield only the redundant device scan. Hotplug callbacks and
+                    // state keepalives still run immediately during continuous input.
+                    if (connectedScanCountdown <= 0 && !deferControllerScan(
+                            connectedScanCountdown,
+                            SystemClock.uptimeMillis() - lastControllerDispatchMs,
+                            inputManager != null && nvstTransport?.useFireTvFastPath() == true,
+                        )
+                    ) {
                         connectedScanCountdown = 10
                         refreshConnectedPhysicalControllers()
                     }
@@ -4041,6 +4051,7 @@ class NativeStreamClient(
 
     private fun dispatchJoystick(event: MotionEvent): Boolean {
         val receivedAtMs = SystemClock.uptimeMillis()
+        lastControllerDispatchMs = receivedAtMs
         val controllerId = controllerIdFor(event)
         activeControllerId = controllerId
         if (!physicalControllerActive) {

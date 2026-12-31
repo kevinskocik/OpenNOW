@@ -12,6 +12,16 @@ class NvstPlaybackBufferTest {
         flip()
     }
 
+    @Test fun overflowTrimsOnlyTheExcessOfAPartiallyConsumedPacket() {
+        val buffer = NvstPlaybackBuffer(20)
+        assertFalse(buffer.append(frames(1, 2, 3, 4, 5)))
+        assertEquals(1, buffer.readable.int)
+        assertTrue(buffer.append(frames(6, 7)))
+        assertEquals(4L, buffer.droppedBytes)
+        assertEquals(20, buffer.size)
+        assertEquals(listOf(3, 4, 5, 6, 7), List(5) { buffer.readable.int })
+    }
+
     @Test fun partialWritesPreserveOrderAcrossCompaction() {
         val buffer = NvstPlaybackBuffer(12)
         assertFalse(buffer.append(frames(0, 1)))

@@ -586,15 +586,23 @@ class MainActivity : ComponentActivity() {
             // Keep window transactions off the controller event's critical path.
             // The menu and stream lifecycle still enforce their own transitions.
             val decor = window.decorView
+            // The periodic watchdog still covers focus changes. Avoid posting
+            // main-loop work on every input tick when both bars are hidden.
+            if (streamPanelExpanded || !streamBarsNeedHiding()) return
             decor.post {
                 if (!streamSystemUiActive || streamPanelExpanded || !decor.isAttachedToWindow) return@post
-                val insets = decor.rootWindowInsets
-                if (insets == null || insets.isVisible(WindowInsets.Type.statusBars()) ||
-                    insets.isVisible(WindowInsets.Type.navigationBars())) applyStreamSystemBars(active = true)
+                if (streamBarsNeedHiding()) applyStreamSystemBars(active = true)
             }
             return
         }
         applyStreamSystemBars(active = true)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private fun streamBarsNeedHiding(): Boolean {
+        val insets = window.decorView.rootWindowInsets ?: return true
+        return insets.isVisible(WindowInsets.Type.statusBars()) ||
+            insets.isVisible(WindowInsets.Type.navigationBars())
     }
 
     private fun updateControllerDispatch() {
@@ -758,7 +766,15 @@ class MainActivity : ComponentActivity() {
         streamSystemUiEnforcerJob = lifecycleScope.launch {
             while (streamSystemUiActive) {
                 delay(STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS)
-                if (deferStreamBars) updateControllerDispatch()
+                if (deferStreamBars) {
+                    updateControllerDispatch()
+                    // The input path already checks both bars while playing.
+                    // Retain the full watchdog when idle or using pointer lock.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        !externalMousePointerCaptureEnabled &&
+                        SystemClock.uptimeMillis() - lastStreamSystemUiInputReapplyMs < STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS &&
+                        !streamBarsNeedHiding()) continue
+                }
                 val navigationBarsVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.navigationBars()) == true
                 } else {

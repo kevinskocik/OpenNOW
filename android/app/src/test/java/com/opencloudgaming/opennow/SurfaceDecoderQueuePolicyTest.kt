@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SurfaceDecoderQueuePolicyTest {
+    @Test fun onlySupersededPrimingRecordsRetireEarlyWithFreshOutput() {
+        val policy = SurfaceDecoderQueuePolicy(60, true)
+        policy.outputProduced(400, 10)
+        assertTrue(policy.canRetireSubmitted(9, 100, 401))
+        assertFalse(policy.canRetireSubmitted(10, 100, 401))
+        assertFalse(policy.canRetireSubmitted(9, 100, 501))
+        policy.outputProduced(750, 20)
+        assertFalse(policy.canRetireSubmitted(14, 410, 751))
+        assertTrue(policy.canRetireSubmitted(9, 100, 751))
+        policy.reset()
+        assertFalse(policy.canRetireSubmitted(9, 100, 752))
+    }
+
+    @Test fun playbackLimitProtectsPrimingAndBoundsBothQueuesAfterWarmup() {
+        val policy = SurfaceDecoderQueuePolicy(60, fireTvNvst = true)
+        assertFalse(policy.atPlaybackLimit(6, 3, 2000))
+        policy.outputProduced(100)
+        assertFalse(policy.atPlaybackLimit(6, 3, 1099))
+        assertFalse(policy.atPlaybackLimit(3, 2, 1100))
+        assertTrue(policy.atPlaybackLimit(4, 2, 1100))
+        assertTrue(policy.atPlaybackLimit(6, 0, 1100))
+        assertTrue(policy.atPlaybackLimit(0, 3, 1100))
+        policy.reset()
+        assertFalse(policy.atPlaybackLimit(6, 3, 2000))
+        val other = SurfaceDecoderQueuePolicy(60)
+        other.outputProduced(0)
+        assertFalse(other.atPlaybackLimit(6, 3, 2000))
+    }
+
     @Test fun skippedInputDoesNotRestartAProducingDecoder() {
         val policy = SurfaceDecoderQueuePolicy(60, fireTvNvst = true)
         policy.outputProduced(0, 1)

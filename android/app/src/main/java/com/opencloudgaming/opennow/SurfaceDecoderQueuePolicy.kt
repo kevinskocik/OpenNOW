@@ -29,10 +29,15 @@ internal class SurfaceDecoderQueuePolicy(fps: Int, private val fireTvNvst: Boole
     // A submitted frame can be skipped by the codec. Its metadata must not
     // trip the age watchdog after newer timestamps have already rendered.
     // Never apply this to pending input or to a decoder with stalled output.
-    fun canRetireSubmitted(ptsUs: Long, queuedAtMs: Long, nowMs: Long): Boolean =
-        fireTvNvst && firstOutputAtMs != null && ptsUs < latestOutputPtsUs &&
-            nowMs - queuedAtMs > FIRE_TV_MAX_AGE_MS &&
-            nowMs - lastOutputAtMs in 0L..RECENT_OUTPUT_MS
+    fun canRetireSubmitted(ptsUs: Long, queuedAtMs: Long, nowMs: Long): Boolean {
+        val first = firstOutputAtMs ?: return false
+        if (!fireTvNvst || ptsUs >= latestOutputPtsUs || nowMs - lastOutputAtMs !in 0L..RECENT_OUTPUT_MS)
+            return false
+        // Priming can skip old input. Retire only its tracking record while
+        // newer output is flowing, before the tighter playback limits apply.
+        val primingRecord = queuedAtMs <= first && nowMs - first in 0L..STARTUP_TIMEOUT_MS
+        return nowMs - queuedAtMs > if (primingRecord) ACTIVE_TIMEOUT_MS else FIRE_TV_MAX_AGE_MS
+    }
 
     // Keep the budget across codec resets. A broken decoder must not loop on IDRs.
     fun takeDirectRecovery(): Boolean {
@@ -47,6 +52,14 @@ internal class SurfaceDecoderQueuePolicy(fps: Int, private val fireTvNvst: Boole
         val first = firstOutputAtMs ?: return false
         return fireTvNvst && nowMs - first < STARTUP_TIMEOUT_MS &&
             nowMs - oldestPendingMs >= 120L
+    }
+
+    // Count both queued codec input and unsent frames. Preserve priming and
+    // the independent stall watchdog, even when an input slot never returns.
+    fun atPlaybackLimit(submitted: Int, pending: Int, nowMs: Long): Boolean {
+        val first = firstOutputAtMs ?: return false
+        return fireTvNvst && nowMs - first >= STARTUP_TIMEOUT_MS &&
+            (pending >= 3 || submitted + pending >= 6)
     }
 
     fun failure(inFlightFrames: Int, queuedBytes: Long, oldestAgeMs: Long, nowMs: Long): String? {

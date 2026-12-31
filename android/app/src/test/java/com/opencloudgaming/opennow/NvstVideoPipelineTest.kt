@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NvstVideoPipelineTest {
+    @Test fun feedbackUsesCorrectedMatchesAndDecaysAfterOnTimeFrames() {
+        val trace = NvstVideoPipeline(60)
+        val timing = SurfaceRenderTiming(trace, 60, "AFTKRT", 30, "OMX.MTK.VIDEO.DECODER.HEVC")
+        val p = 16_683_350L
+        fun report(i: Long, extra: Long) {
+            timing.schedule(i, i*p, periodNs = p)
+            timing.rendered(i, (i + 2 + extra)*p)
+        }
+        report(1, 0)
+        assertEquals(0L, timing.releaseAdvanceNs)
+        report(2, 1)
+        assertEquals(250_000L, timing.releaseAdvanceNs)
+        timing.rendered(2, 12*p)
+        assertEquals(250_000L, timing.releaseAdvanceNs)
+        for (i in 3L..8L) report(i, 1)
+        assertEquals(0L, timing.releaseAdvanceNs)
+        val row = trace.report(parseNvstNetworkMetrics("1,0,32,0"))
+        assertTrue(row, " vsyncLate=7 " in row)
+        assertTrue(row, " lateSteadyCadence=6 lateWithGap=1 " in row)
+        report(10, 1)
+        report(9, 1)
+        assertEquals(250_000L, timing.releaseAdvanceNs)
+        assertTrue(" renderOutOfOrder=1 " in trace.report(parseNvstNetworkMetrics("1,0,32,0")))
+        for (i in 11L..14L) report(i, i - 9)
+        assertEquals(1_000_000L, timing.releaseAdvanceNs)
+        for (i in 15L..35L) report(i, 0)
+        assertEquals(0L, timing.releaseAdvanceNs)
+    }
+
     @Test fun mediaAndArrivalSpansExcludeDiscontinuitiesAndWrap() {
         val trace = NvstVideoPipeline(60)
         trace.incoming(0, true, 0)

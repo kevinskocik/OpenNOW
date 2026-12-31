@@ -94,3 +94,7 @@ internal class FireTvControllerDispatch {
         originalPriority = null
     }
 }
+
+// At 100 ms per tick, force the scan after at most ten deferrals.
+internal fun deferControllerScan(countdown: Int, inputAgeMs: Long, fastPathWithListener: Boolean): Boolean =
+    fastPathWithListener && countdown in -9..0 && inputAgeMs in 0L..99L

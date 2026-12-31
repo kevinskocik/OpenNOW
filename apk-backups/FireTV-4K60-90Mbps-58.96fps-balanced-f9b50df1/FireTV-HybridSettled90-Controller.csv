@@ -1,0 +1,4 @@
+build,dispatchMaxMs,workerMaxMs,toJniOver16Pct,queueOver4Pct,queueMaxMs
+SmoothInput90,34,6,0.672,0.584,9.631
+HybridCold90,68,12,1.72,1.729,25.478
+HybridSettled90,32,7,0.663,0.559,12.914

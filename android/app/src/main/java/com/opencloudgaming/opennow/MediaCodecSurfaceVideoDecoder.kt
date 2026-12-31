@@ -77,7 +77,7 @@ internal class MediaCodecSurfaceVideoDecoder(
         var stageStartNs: Long)
     private data class PendingFrame(val buffer: ByteBuffer, val info: FrameInfo)
     private val encodedBuffers = MediaBufferPool(
-        compact = fireTvNvst && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync,
+        compact = fireTvNvst && presentationMode.lowLatencyDecoder,
     )
     private val pendingFrames = java.util.ArrayDeque<PendingFrame>()
     private val inputSlots = java.util.ArrayDeque<Int>()
@@ -136,7 +136,7 @@ internal class MediaCodecSurfaceVideoDecoder(
             failureReason = null
             needsKeyFrame = true
             val priority = when {
-                fireTvNvst && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync ->
+                fireTvNvst && presentationMode.lowLatencyDecoder ->
                     FIRE_TV_VIDEO_PRIORITY
                 fireTvNvst -> Process.THREAD_PRIORITY_DISPLAY
                 else -> Process.THREAD_PRIORITY_DEFAULT
@@ -263,10 +263,21 @@ internal class MediaCodecSurfaceVideoDecoder(
                 }
                 // Release all queued references and keep the same SurfaceView and NVST
                 // session. NO_OUTPUT asks for a fresh IDR to configure a new codec.
+                pipeline?.lastQueueRestart = reason.replace(' ', '_') +
+                    "_pending=${pendingFrames.size}_submitted=${frames.size()}_oldestMs=${nowMs - oldestMs}"
                 pipeline?.count(Count.queueRestarts)
                 NativeInputDiagnostics.addRetained("nvst.surface-restart",
                     "NVST restarting direct codec: $reason pending=${pendingFrames.size} inCodec=${frames.size()}")
                 stopCodecLocked()
+                return@synchronized VideoCodecStatus.NO_OUTPUT
+            }
+            if (presentationMode == SurfacePresentationMode.FireTvAdaptive &&
+                queuePolicy.atPlaybackLimit(frames.size(), pendingFrames.size, nowMs)) {
+                // Let accepted references drain. Never drop an arbitrary HEVC
+                // delta and continue the dependent chain. NVST requests an IDR
+                // on NO_OUTPUT and the decoder stays attached to its surface.
+                pipeline?.count(Count.queueLimitHits)
+                needsKeyFrame = true
                 return@synchronized VideoCodecStatus.NO_OUTPUT
             }
             if (pipeline != null && frame.frameType == EncodedImage.FrameType.VideoFrameKey &&
@@ -332,9 +343,10 @@ internal class MediaCodecSurfaceVideoDecoder(
                                 if (present) {
                                     val now = System.nanoTime()
                                     val refresh = outputSurface?.refresh
-                                    val target = presentationClock.next(frame.timestampNs, now, refresh)
+                                    val target = presentationClock.next(frame.timestampNs, now, refresh,
+                                        renderTiming?.releaseAdvanceNs ?: 0L)
                                     renderTiming?.schedule(ptsUs, presentationClock.expectedVsyncNs, target, refresh?.periodNs ?: 0L, now)
-                                    if (fireTvNvst && presentationMode == SurfacePresentationMode.Immediate) {
+                                    if (fireTvNvst && presentationMode.immediateRelease) {
                                         decoder.releaseOutputBuffer(index, true)
                                     } else {
                                         decoder.releaseOutputBuffer(index, target)

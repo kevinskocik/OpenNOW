@@ -3,7 +3,7 @@ package com.opencloudgaming.opennow
 import java.nio.ByteBuffer
 
 /** 48 kHz, stereo PCM16. Keep only the latest 100 ms when the route stalls. */
-internal class NvstPlaybackBuffer(private val limitBytes: Int = 19_200) {
+internal class NvstPlaybackBuffer(val limitBytes: Int = 19_200) {
     // Spare tail space avoids compacting on every packet when nearly full.
     val readable: ByteBuffer = ByteBuffer.allocateDirect(limitBytes * 2).apply { limit(0) }
     val size get() = readable.remaining()

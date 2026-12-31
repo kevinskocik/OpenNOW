@@ -5,6 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamSystemUiTest {
+    @Test fun controllerScanYieldsOnlyDuringActiveInputWithBoundedDeferral() {
+        assertTrue(deferControllerScan(0, 0, true))
+        assertTrue(deferControllerScan(-9, 99, true))
+        assertFalse(deferControllerScan(-10, 0, true))
+        assertFalse(deferControllerScan(0, 100, true))
+        assertFalse(deferControllerScan(0, 0, false))
+    }
+
     @Test
     fun leavesTransientThreeButtonNavigationVisibleLongEnoughToUse() {
         assertFalse(

@@ -243,6 +243,9 @@ internal class NvstTransport(
     private val inputWorker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(128), { task -> Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+            if (fastPath) runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }
             task.run()
         }, "OpenNOW-NVST-input") }, ThreadPoolExecutor.AbortPolicy())
 
@@ -318,6 +321,24 @@ internal class NvstTransport(
         }
     }
 
+    // The native bundle owns the input command queue. Its Rust thread name
+    // is truncated by Linux to 15 bytes. The separate Mjolnir video worker
+    // must keep its current scheduling. Resolve once, off the input path.
+    private fun prioritizeFireTvInputBundle() {
+        runCatching {
+            val tasks = java.io.File("/proc/self/task").listFiles() ?: return
+            val bundle = tasks.singleOrNull { task ->
+                runCatching { task.resolve("comm").readText().trim() }.getOrNull() == "opennow-nvst-vi"
+            } ?: return
+            val tid = bundle.name.toInt()
+            val priority = android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY
+            if (!stopped && android.os.Process.getThreadPriority(tid) > priority) {
+                android.os.Process.setThreadPriority(tid, priority)
+                android.util.Log.i("OpenNOWInputTiming", "Input bundle priority=${android.os.Process.getThreadPriority(tid)}")
+            }
+        }.onFailure { android.util.Log.w("OpenNOWInputTiming", "Bundle priority unchanged", it) }
+    }
+
     @Keep fun onNativeEvent(kind: String, detail: String) {
         if (stopped) return
         if (kind == "stage") NativeInputDiagnostics.add(detail)
@@ -326,7 +347,10 @@ internal class NvstTransport(
             return
         }
         when (kind) {
-            "input-ready" -> inputReady = true
+            "input-ready" -> {
+                if (fastPath && !inputReady) prioritizeFireTvInputBundle()
+                inputReady = true
+            }
             "input-unavailable", "error" -> {
                 inputReady = false
                 inputSendQueue.reset()

@@ -7,6 +7,7 @@ internal class NvstVideoPipeline(fps: Int) {
     var renderProbe: ((targetNs: Long, predictedNs: Long, renderedNs: Long) -> Unit)? = null
     @Volatile var hevcInput: HevcPrecision? = null
     @Volatile var audioReport: String? = null
+    @Volatile var lastQueueRestart: String? = null
     @Volatile var codecOutput = "outputBits=unknown"
 
     enum class Count {
@@ -17,7 +18,8 @@ internal class NvstVideoPipeline(fps: Int) {
         callbackWaitUs, inputCallUs, outputWithLaterInput, boostStarts, boostReapplies, bufferIdrs, bufferRestarts,
         retiredInputs, queueRestarts,
         cadencePairs, cadenceResets, rtpSpanUs, arrivalSpanUs, slowRtp, slowArrival,
-        slowBoth, arrivalSlipUs, tightReleases, lateTightReleases
+        slowBoth, arrivalSlipUs, tightReleases, lateTightReleases, queueLimitHits,
+        lateSteadyCadence, lateWithGap, renderOutOfOrder
     }
 
     // Written and consumed on the NVST video handoff thread.
@@ -129,6 +131,7 @@ internal class NvstVideoPipeline(fps: Int) {
         return buildString {
             val i = Count.entries.size
             append("sessionNs=$startNs timeNs=${row[i]}")
+            lastQueueRestart?.let { append(" lastQueueRestart=$it") }
             network.pipeline?.let {
                 append(" expected=${it.expected} packets=${it.received} assembled=${it.assembled}")
                 append(" backpressure=${it.backpressure} recoveries=${it.recoveries}")
@@ -165,6 +168,46 @@ internal class SurfaceRenderTiming(
     private val delayedReport = model == "AFTKRT" && sdk == 30 && fps == 60 &&
         codec.equals("OMX.MTK.VIDEO.DECODER.HEVC", ignoreCase = true)
     private val toleranceNs = 500_000_000L / fps.coerceAtLeast(1)
+    // Render callbacks run on the telemetry thread. Only publish a bounded
+    // hint to the codec thread, never hold the timing lock during release.
+    @Volatile var releaseAdvanceNs = 0L
+        private set
+    private var lastFeedbackPts = Long.MIN_VALUE
+    private var lastExpected = 0L
+    private var lastPresented = 0L
+    private var lastLate = false
+
+    // A persistent one-tick offset is different from a new missed refresh.
+    // Keep the original late counter comparable across builds. Only a new
+    // miss should increase the advance. Use render timestamps, not arrival
+    // times of vendor callbacks, which may be batched.
+    private fun feedback(ptsUs: Long, predicted: Long, rendered: Long, offset: Long, late: Boolean) {
+        if (ptsUs <= lastFeedbackPts) {
+            trace.count(NvstVideoPipeline.Count.renderOutOfOrder)
+            return
+        }
+        lastFeedbackPts = ptsUs
+        if (offset == 0L) {
+            lastExpected = 0L
+            lastLate = false
+            releaseAdvanceNs = 0L
+            return
+        }
+        val period = offset / 2
+        val elapsed = rendered - lastPresented
+        val consecutive = lastExpected != 0L &&
+            kotlin.math.abs(predicted - lastExpected - period) < period / 4
+        val steady = late && lastLate && consecutive && kotlin.math.abs(elapsed - period) < period / 4
+        if (steady) trace.count(NvstVideoPipeline.Count.lateSteadyCadence)
+        if (late && lastExpected != 0L && elapsed > period * 3 / 2)
+            trace.count(NvstVideoPipeline.Count.lateWithGap)
+        releaseAdvanceNs = if (late && !steady) minOf(1_000_000L, releaseAdvanceNs + 250_000L)
+            else maxOf(0L, releaseAdvanceNs - 50_000L)
+        lastPresented = rendered
+        lastExpected = predicted
+        lastLate = late
+    }
+
     private val pts = LongArray(64)
     private val offsets = LongArray(pts.size)
     private val expected = LongArray(pts.size)
@@ -191,6 +234,7 @@ internal class SurfaceRenderTiming(
             val rawDelta = timeNs - expected[index]
             val offset = offsets[index]
             val delta = rawDelta - offset
+            if (delayedReport) feedback(ptsUs, expected[index], timeNs, offset, delta > toleranceNs)
             if (rawDelta > toleranceNs) trace.count(NvstVideoPipeline.Count.vsyncRawLate)
             if (offset != 0L) trace.count(NvstVideoPipeline.Count.vsyncAdjusted)
             expected[index] = 0L

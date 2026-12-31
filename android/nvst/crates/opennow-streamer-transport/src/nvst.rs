@@ -2968,6 +2968,33 @@ impl FecBlock {
         ))
     }
 
+    // Called once when a new gap reaches the head of the FEC queue.
+    // An ordered prefix has only one missing tail, already requested.
+    fn request_other_gaps(&self, last: u64, now: Instant, feedback: &NvstFeedbackState) {
+        if self.shards.is_empty() || last < self.base_index {
+            return;
+        }
+        let data = &self.shards[..self.layout.data_shards];
+        let mut index = (last - self.base_index) as usize + 1;
+        for _ in 1..MAX_NACK_BATCHES_PER_POLL {
+            while index < data.len() && data[index].is_some() {
+                index += 1;
+            }
+            if index >= data.len() {
+                break;
+            }
+            let first = index;
+            while index < data.len() && data[index].is_none() {
+                index += 1;
+            }
+            feedback.request_nack(
+                self.base_index + first as u64,
+                self.base_index + (index - 1) as u64,
+                now,
+            );
+        }
+    }
+
     fn first_missing_data_run(&self) -> Option<(u64, u64)> {
         if self.shards.is_empty() {
             return self.missing_data_range();
@@ -3653,7 +3680,10 @@ impl NvstVideoReceiver {
             }
         }
 
-        let result = if let Some(layout) = FecPacketLayout::from_packet(&packet) {
+        let packet_index = packet.index;
+        let prior_fec_gap = self.fec_reorder.gap_wait;
+        let layout = FecPacketLayout::from_packet(&packet);
+        let result = if let Some(layout) = layout {
             if layout.shard_index >= layout.data_shards {
                 self.fec_packets += 1;
             }
@@ -3673,6 +3703,22 @@ impl NvstVideoReceiver {
             self.config
                 .feedback
                 .request_nack(first_missing_index, last_missing_index, now);
+            // Discover separate holes in the same round trip. Never include
+            // buffered data or parity in the additional requests.
+            if result.recovery.is_none() {
+                if layout.is_some() {
+                    if prior_fec_gap != self.fec_reorder.gap_wait
+                        && let Some((_, head)) = self.fec_reorder.blocks.first_key_value()
+                    {
+                        head.request_other_gaps(last_missing_index, now, &self.config.feedback);
+                    }
+                } else if let Some((&previous, _)) = self.reorder.packets.range(..packet_index).next_back()
+                    && packet_index - previous > 1
+                    && packet_index.saturating_sub(first_missing_index) < self.reorder.max_packets as u64
+                {
+                    self.config.feedback.request_nack(previous + 1, packet_index - 1, now);
+                }
+            }
         }
         if let Some(reason) = result.dropped {
             if matches!(reason, NvstDropReason::StaleRtpPacket { .. }) {
@@ -5607,6 +5653,7 @@ fn run_nvst_webrtc_bundle(
         // request retransmission while the reorder buffer still holds later
         // packets, then request a keyframe if bounded recovery was exhausted.
         if application_ready
+            && feedback.has_nacks.load(Ordering::Acquire)
             && now.duration_since(last_recovery_send) >= RTCP_RECOVERY_INTERVAL
             && let Some((media_ssrc, _)) = feedback.stream_snapshot()
         {
@@ -5621,6 +5668,9 @@ fn run_nvst_webrtc_bundle(
                     let Some((first, last)) = feedback.take_nack_up_to(now, packet_budget) else {
                         break;
                     };
+                    // Charge the poll budget only when a range is due. Idle
+                    // polls must not delay the first request past its 1 ms guard.
+                    last_recovery_send = now;
                     packet_budget -= (last - first + 1) as usize;
                     let admitted = if mjolnir {
                         let missing: Vec<u16> = (first..=last).map(|index| index as u16).collect();
@@ -5644,7 +5694,6 @@ fn run_nvst_webrtc_bundle(
                     }
                 }
             }
-            last_recovery_send = now;
         }
 
         // Do not gate control IDR on stream_snapshot(): it is needed most when

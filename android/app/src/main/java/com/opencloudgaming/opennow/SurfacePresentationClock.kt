@@ -7,9 +7,14 @@ internal enum class SurfacePresentationMode {
     AdaptiveDisplaySync,
     BufferedDisplaySync,
     ResponsiveDisplaySync,
-    LowLatencyDisplaySync;
+    LowLatencyDisplaySync,
+    FireTvAdaptive;
 
-    val responsive: Boolean get() = this == ResponsiveDisplaySync || this == LowLatencyDisplaySync
+    // Both paced profiles retain compact buffers, boost and the same codec priority.
+    val lowLatencyDecoder: Boolean get() = this == LowLatencyDisplaySync || this == FireTvAdaptive
+    val immediateRelease: Boolean get() = this == Immediate
+
+    val responsive: Boolean get() = this == ResponsiveDisplaySync || lowLatencyDecoder
 
     val buffered: Boolean get() = this == BufferedDisplaySync || responsive
     val adaptive: Boolean get() = this == AdaptiveDisplaySync || buffered
@@ -17,7 +22,7 @@ internal enum class SurfacePresentationMode {
 
 internal fun fireTvPresentationMode(fps: Int, testProfile: Boolean, model: String): SurfacePresentationMode = when {
     !testProfile || fps != 60 -> SurfacePresentationMode.DisplaySync
-    model == "AFTKRT" -> SurfacePresentationMode.LowLatencyDisplaySync
+    model == "AFTKRT" -> SurfacePresentationMode.FireTvAdaptive
     else -> SurfacePresentationMode.ResponsiveDisplaySync
 }
 
@@ -38,7 +43,7 @@ internal class SurfacePresentationClock(
 
     private val adaptive = mode.adaptive
     private val buffered = mode.buffered
-    private val lowLatency = mode == SurfacePresentationMode.LowLatencyDisplaySync
+    private val lowLatency = mode.lowLatencyDecoder
     private var reserveUntilNs = 0L
     private var lastTightSlotNs = 0L
     private var shortLeadFrames = 0
@@ -49,14 +54,14 @@ internal class SurfacePresentationClock(
     var expectedVsyncNs = 0L
         private set
 
-    fun next(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh? = null): Long {
-        if (mode == SurfacePresentationMode.Immediate) return nowNs
+    fun next(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh? = null, advanceNs: Long = 0L): Long {
+        if (mode.immediateRelease) return nowNs
         if (adaptive || mode == SurfacePresentationMode.DisplaySync) {
             // One frame per refresh, including the 60 fps / 59.94 Hz pairing.
             // Keep media pacing for mismatched displays and stale vsync samples.
             if (refresh != null && refresh.periodNs in (frameNs - frameNs / 100)..(frameNs + frameNs / 100)
                 && nowNs - refresh.vsyncNs in 0L..1_500_000_000L) {
-                return displayTarget(mediaNs, nowNs, refresh)
+                return displayTarget(mediaNs, nowNs, refresh, advanceNs)
             }
             if (lastPeriodNs != 0L) reset()
         }
@@ -90,7 +95,27 @@ internal class SurfacePresentationClock(
         return target
     }
 
-    private fun displayTarget(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh): Long {
+    // Keep the logical refresh grid for pacing. A distant midpoint must
+    // not force a steady stream to accumulate another refresh of lead.
+    private fun adaptiveRelease(slot: Long, now: Long, period: Long, advanceNs: Long): Long {
+        // Allow short catch-up bursts to keep distinct timestamps. Pay down
+        // excess lead by 1/8 refresh per regular frame, bounded at 1.5 ticks.
+        val ceiling = (lastTargetNs + period * 7 / 8)
+            .coerceIn(now + 18_000_000L, now + period * 3 / 2)
+        val earliest = maxOf(now + period / 32, lastTargetNs, minOf(slot - period * 3 / 8, ceiling))
+        val latest = maxOf(earliest, slot + period / 8)
+        val reserve = minOf(jitterNs / 4, 1_000_000L)
+        val lead = (period + reserve - advanceNs.coerceIn(0L, 1_000_000L))
+            .coerceIn(16_000_000L, 18_000_000L)
+        val wanted = (now + lead).coerceIn(earliest, latest)
+        // If the slot is already tight, make the frame eligible earlier
+        // instead of deferring by one refresh. Never cross a queued target.
+        lastTargetNs = if (wanted - now in 8_000_000L..12_000_000L)
+            maxOf(earliest, now + 7_500_000L) else wanted
+        return lastTargetNs
+    }
+
+    private fun displayTarget(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh, advanceNs: Long): Long {
         val period = refresh.periodNs
         val previous = lastMediaNs
         val restart = previous == null || mediaNs <= previous || mediaNs - previous > 3 * frameNs ||
@@ -121,7 +146,15 @@ internal class SurfacePresentationClock(
             buffered -> period
             else -> period / 2
         }
-        val initial = if (next - nowNs < floor) next + period else next
+        // A delayed but contiguous frame is often followed by a catch-up
+        // burst. After a real stall use the earlier midpoint only if the
+        // latch is still at least one refresh away and the old slot is past.
+        // Preserve startup, discontinuity and steady playback margins.
+        val catchUp = fireTvNvst && lowLatency && previous != null &&
+            mediaNs > previous && mediaNs - previous <= frameNs * 3 / 2 &&
+            deviation >= period * 3 / 2 && lastSlotNs < nowNs &&
+            next - nowNs > period / 2
+        val initial = if (!catchUp && next - nowNs < floor) next + period else next
         var slot = initial
         if (restart) {
             reserveUntilNs = 0L
@@ -147,6 +180,9 @@ internal class SurfacePresentationClock(
         if (!adaptive) return slot.coerceIn(nowNs, nowNs + period * 3 / 2)
         if (buffered) {
             expectedVsyncNs = slot + period / 2
+            if (mode == SurfacePresentationMode.FireTvAdaptive) {
+                return adaptiveRelease(slot, nowNs, period, advanceNs)
+            }
             if (lowLatency) {
                 // Make the buffer eligible earlier within its refresh interval.
                 // Keep a phase guard on both sides and retain the logical slot
@@ -166,9 +202,16 @@ internal class SurfacePresentationClock(
                 // Leave 1/6 tick between the previous refresh and eligibility.
                 // Slew back over subsequent frames to avoid a sudden release
                 // interval jump as callbacks alternate across the threshold.
-                val releaseAdvance = if (fireTvNvst && !restart && slot - nowNs < period) {
-                    period / 3
-                } else advance
+                val releaseAdvance = when {
+                    !fireTvNvst || restart -> advance
+                    slot - nowNs < period -> period / 3
+                    // Stable output near the midpoint can still miss the
+                    // compositor latch. Move eligibility up by at most 1/16
+                    // tick without changing the slot or buffering a frame.
+                    kotlin.math.abs(deviation) <= period / 16 && slot - nowNs <= period + period / 32 ->
+                        maxOf(advance, period * 3 / 16)
+                    else -> advance
+                }
                 lastTargetNs = maxOf(earliest, slot - releaseAdvance)
                 // A clipped release never used the full advance. Avoid carrying
                 // a fictitious shift into the next frame after a stall.
@@ -252,7 +295,7 @@ internal class SurfacePresentationClock(
             // A small early arrival can also cross the horizon. Absorb at
             // most 1/16 tick of overshoot on Fire TV. A sustained phase
             // shift fails the previous-lead check on the next callback.
-            val smallCrossing = fireTvNvst && deviation < -period / 32 &&
+            val smallCrossing = fireTvNvst && deviation < 0L &&
                 lead <= horizon + period / 16
             if (deviation < -period / 8 || smallCrossing) return planned
         }

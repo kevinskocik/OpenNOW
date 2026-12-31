@@ -34,12 +34,11 @@ internal class NvstAudioOutput(
     private var lastPacketNs = 0L
     private var previousXruns = 0
     private val info = MediaCodec.BufferInfo()
-    private val pending = java.util.ArrayDeque<ByteBuffer>()
-    private val buffers = MediaBufferPool(direct = true, maxBytes = NVST_AUDIO_PENDING_LIMIT_BYTES)
+    private val pending = NvstPlaybackBuffer()
     private var timing: NvstAudioTiming? = null
-    private var pendingBytes = 0
-    private var peakPendingBytes = 0
-    private var droppedPcmBytes = 0L
+    private val pendingBytes get() = pending.size
+    private val peakPendingBytes get() = pending.peakBytes
+    private val droppedPcmBytes get() = pending.droppedBytes
     private var droppedOpusPackets = 0L
     private var lastPressureLoggedAtMs = -NVST_AUDIO_DIAGNOSTIC_INTERVAL_MS
     private var appliedMute: Boolean? = null
@@ -186,7 +185,7 @@ internal class NvstAudioOutput(
         if (ptsNs != null) lastPacketNs = now
         // Keep MMAP alive during a break in packet delivery. Only bridge
         // missing playback time with silence. Real queued PCM always wins.
-        if (started && pending.isEmpty() && (refillPending || gapNs >= 15_000_000L)) bridgeGap()
+        if (started && pendingBytes == 0 && (refillPending || gapNs >= 15_000_000L)) bridgeGap()
         if (stats.observe(now, ptsNs, contiguous)) {
             val underruns = runCatching { underruns() }.getOrDefault(-1)
             // XRuns count missed bursts, not failed devices. A healthy
@@ -194,7 +193,7 @@ internal class NvstAudioOutput(
             // Preserve the retry budget for failed or stalled output.
             if (started && underruns - lastReportXruns >= 24) {
                 gapBursts++
-                if (pending.isEmpty()) bridgeGap()
+                if (pendingBytes == 0) bridgeGap()
             }
             if (underruns >= 0) lastReportXruns = underruns
             if (track != null || stream != 0L) {
@@ -250,7 +249,7 @@ internal class NvstAudioOutput(
         // Only during active playback. At 90 ms queued, try to move the
         // oldest samples to the device before accepting another PCM burst.
         // Keep the 100 ms cap and never wait for the mixer.
-        if (started && pendingBytes + pcm.remaining() >= NVST_AUDIO_PENDING_LIMIT_BYTES * 9 / 10 &&
+        if (started && pendingBytes + pcm.remaining() >= pending.limitBytes * 9 / 10 &&
             reserve?.expandForPressure() == true) {
             resize(baseFrames + NvstAudioReserve.MAX_EXTRA)
             drainPcm()
@@ -277,6 +276,7 @@ internal class NvstAudioOutput(
 
     fun drain() {
         drainPcm()
+        val codec = decoder ?: return
         repeat(8) {
             val output = codec.dequeueOutputBuffer(info, 0)
             if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) return@repeat
@@ -294,41 +294,16 @@ internal class NvstAudioOutput(
     private fun consumePcm(pcm: ByteBuffer) {
         if (!pcm.hasRemaining()) return
         runCatching { recordingAudio(pcm.duplicate()) }
-        if (pending.isEmpty() && (started || track != null)) writePcm(pcm)
-        if (pcm.hasRemaining()) {
-            // A stalled output cannot retain unbounded audio or block the video worker.
-            val previousDroppedBytes = droppedPcmBytes
-            while (pending.isNotEmpty() && pendingBytes + pcm.remaining() > NVST_AUDIO_PENDING_LIMIT_BYTES) {
-                val dropped = pending.removeFirst()
-                val droppedBytes = dropped.remaining()
-                buffers.recycle(dropped)
-                pendingBytes -= droppedBytes
-                droppedPcmBytes += droppedBytes
-            }
-            if (pcm.remaining() <= NVST_AUDIO_PENDING_LIMIT_BYTES) {
-                val retained = buffers.copy(pcm)
-                pendingBytes += retained.remaining()
-                peakPendingBytes = maxOf(peakPendingBytes, pendingBytes)
-                pending.addLast(retained)
-            } else {
-                droppedPcmBytes += pcm.remaining()
-            }
-            if (droppedPcmBytes != previousDroppedBytes) {
-                recordPressure("pcm-queue-overflow")
-            }
-        }
+        if (pendingBytes == 0 && (started || track != null)) writePcm(pcm)
+        // Keep the newest 100 ms, trimming only excess stereo frames.
+        if (pcm.hasRemaining() && pending.append(pcm)) recordPressure("pcm-queue-overflow")
     }
 
     private fun drainPcm() {
-        if (pending.isEmpty() || !prepareOutput()) return
-        while (pending.isNotEmpty()) {
-            val pcm = pending.first()
-            val written = writePcm(pcm)
-            if (written <= 0) return
-            pendingBytes -= written
-            if (pcm.hasRemaining()) return
-            buffers.recycle(pending.removeFirst())
-        }
+        if (pendingBytes == 0 || !prepareOutput()) return
+        // Both writers advance the direct buffer by the bytes actually
+        // accepted. Leave a partial tail queued until the next worker tick.
+        writePcm(pending.readable)
     }
 
     private fun writeToDevice(pcm: ByteBuffer): Int {
@@ -371,8 +346,7 @@ internal class NvstAudioOutput(
 
     private fun diagnosticSummary(event: String): String =
         "NVST audio event=$event droppedOpusPackets=$droppedOpusPackets " +
-            "droppedPcmBytes=${pending.droppedBytes} pendingPcmBytes=${pending.size} " +
-            "peakPendingPcmBytes=${pending.peakBytes} trackFrames=${track.bufferSizeInFrames} trackUnderruns=${track.underrunCount}"
+            "droppedPcmBytes=$droppedPcmBytes pendingPcmBytes=$pendingBytes peakPendingPcmBytes=$peakPendingBytes"
 
     fun close() {
         try {

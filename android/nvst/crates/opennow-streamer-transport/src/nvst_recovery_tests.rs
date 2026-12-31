@@ -273,3 +273,49 @@ fn fec_repair_cancels_an_outstanding_nack_without_counting_a_retransmission() {
     assert_eq!(receiver.recovered_retransmissions, 0);
     assert!(!feedback.keyframe_request_pending());
 }
+
+
+#[test]
+fn separate_data_gaps_are_requested_in_one_round_without_parity() {
+    let config = config();
+    let feedback = config.feedback();
+    let crypto = test_srtp(&config);
+    let mut receiver = NvstVideoReceiver::new(config);
+    let now = Instant::now();
+    let initial = reference_fec_block(10, 5, 1, 200, true);
+    let damaged = reference_fec_block(13, 6, 6, 50, false);
+    let successor = reference_fec_block(22, 7, 1, 200, false);
+    for packet in [&initial[0], &damaged[0], &damaged[2], &damaged[5], &successor[0]] {
+        receiver.process_datagram(peer(), &protect_for_test(&crypto, packet.clone(), 0), now);
+    }
+    assert_eq!(feedback.take_nack(now), None);
+    let due = now + NACK_INITIAL_WAIT;
+    assert_eq!(feedback.take_nack(due), Some((14, 14)));
+    assert_eq!(feedback.take_nack(due), Some((16, 17)));
+    assert_eq!(feedback.take_nack(due), None);
+    for index in [4, 1, 3] {
+        let data = protect_for_test(&crypto, damaged[index].clone(), 0);
+        receiver.process_datagram(peer(), &data, due);
+    }
+    assert_eq!(feedback.take_nack(due + NACK_RETRY_INTERVAL), None);
+    assert_eq!(receiver.recovered_retransmissions, 3);
+    assert_eq!(receiver.packet_gap_recoveries, 0);
+}
+
+#[test]
+fn second_rtp_gap_can_recover_before_the_head() {
+    let config = config();
+    let feedback = config.feedback();
+    let crypto = test_srtp(&config);
+    let mut receiver = NvstVideoReceiver::new(config);
+    let now = Instant::now();
+    for sequence in [1_u16, 3, 6, 5] {
+        let packet = build_plaintext_rtp(sequence, FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA,
+            u32::from(sequence), &[0, 0, 1, 0x65]);
+        receiver.process_datagram(peer(), &protect_for_test(&crypto, packet, 0), now);
+    }
+    let due = now + NACK_INITIAL_WAIT;
+    assert_eq!(feedback.take_nack(due), Some((2, 2)));
+    assert_eq!(feedback.take_nack(due), Some((4, 4)));
+    assert_eq!(feedback.take_nack(due), None);
+}

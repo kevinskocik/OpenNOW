@@ -5,6 +5,72 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SurfacePresentationClockTest {
+    @Test fun lateContiguousOutputKeepsDistinctSlotsForTheFollowingBurst() {
+        val p = 16_683_350L
+        for (gap in listOf(3L, 4L, 10L)) {
+            val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+            clock.next(0, p / 2, DisplayRefresh(0, p))
+            val now = gap * p + p * 94 / 100
+            val first = clock.next(p, now, DisplayRefresh(gap * p, p))
+            assertEquals((gap + 2) * p, clock.expectedVsyncNs)
+            assertTrue(first in now..(now + p))
+            val follow = now + p / 10
+            val second = clock.next(2 * p, follow, DisplayRefresh((gap + 1) * p, p))
+            assertEquals((gap + 3) * p, clock.expectedVsyncNs)
+            assertTrue(second in (first + 1)..(follow + 2 * p))
+        }
+    }
+
+    @Test fun catchUpDoesNotPullForwardANewMediaTimeline() {
+        val p = 16_683_350L
+        val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+        clock.next(0, p / 2, DisplayRefresh(0, p))
+        clock.next(5 * p, 5 * p + p * 94 / 100, DisplayRefresh(5 * p, p))
+        assertEquals(8 * p, clock.expectedVsyncNs)
+    }
+
+    @Test fun adaptiveReleaseRepaysExcessAfterBurstsWithoutMovingBackwards() {
+        val p = 16_683_350L
+        val clock = SurfacePresentationClock(60, SurfacePresentationMode.FireTvAdaptive, true)
+        var previous = 0L
+        repeat(120) { i ->
+            val now = i * p + if (i == 1) 14_000_000L else 0L
+            val target = clock.next(i * p, now, DisplayRefresh(i * p, p))
+            assertTrue(target >= previous)
+            assertTrue(target - now <= p * 3 / 2)
+            if (i >= 10) assertTrue("lead ${target-now}", target - now in 16_000_000L..18_000_000L)
+            previous = target
+        }
+    }
+
+    @Test fun stableFireTvOutputImprovesLatchMarginWithinTheSameRefresh() {
+        val p = 16_683_350L
+        val tuned = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+        val reference = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync)
+        repeat(60) { i ->
+            val now = i * p + p / 2
+            val refresh = DisplayRefresh(i * p, p)
+            val old = reference.next(i * p, now, refresh)
+            val release = tuned.next(i * p, now, refresh)
+            assertEquals(reference.expectedVsyncNs, tuned.expectedVsyncNs)
+            assertTrue(release in now..old)
+            if (i > 0) assertEquals(p * 3 / 16 - p / 8, old - release)
+        }
+    }
+
+    @Test fun tinyEarlyCrossingPreservesCadenceOnlyForTransientOvershoot() {
+        val p = 16_666_660L
+        fun slots(lastPhase: Int): List<Long> {
+            val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+            return listOf(90, 79, 76, lastPhase).mapIndexed { i, phase ->
+                clock.next(i * p, i * p + p * phase / 100, DisplayRefresh(i * p, p))
+                clock.expectedVsyncNs
+            }
+        }
+        assertEquals(listOf(3*p, 4*p, 5*p, 6*p), slots(79))
+        assertEquals(listOf(3*p, 4*p, 5*p, 5*p), slots(76))
+    }
+
     @Test fun smallEarlyCrossingKeepsOneDistinctSlotWithoutExtendingTheHorizon() {
         val p = 16_666_660L
         val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
@@ -232,13 +298,63 @@ class SurfacePresentationClockTest {
         assertEquals(4 * p, clock.expectedVsyncNs)
     }
 
-    @Test fun fireTvStick60UsesShortLeadWithDecoderBoostEligible() {
+    @Test fun fireTvStick60UsesBoundedTimestampedReleaseWithDecoderBoostEligible() {
         val mode = fireTvPresentationMode(60, testProfile = true, model = "AFTKRT")
-        assertEquals(SurfacePresentationMode.LowLatencyDisplaySync, mode)
+        assertEquals(SurfacePresentationMode.FireTvAdaptive, mode)
+        assertTrue(mode.lowLatencyDecoder)
+        assertTrue(mode.adaptive)
+        assertTrue(!mode.immediateRelease)
+        val clock = SurfacePresentationClock(60, mode, fireTvNvst = true)
+        val p = 16_683_350L
+        for (now in listOf(p, p + 500_000L, 3*p, 4*p + 1_000_000L)) {
+            val target = clock.next(now + p, now, DisplayRefresh(now - 1L, p))
+            assertTrue(target in (now + 1)..(now + p * 2))
+            assertTrue(clock.expectedVsyncNs > target)
+        }
         assertEquals(SurfacePresentationMode.ResponsiveDisplaySync, fireTvPresentationMode(60, true, "other"))
         assertTrue(mode.responsive)
         assertEquals(SurfacePresentationMode.DisplaySync, fireTvPresentationMode(60, testProfile = false, model = "AFTKRT"))
         assertEquals(SurfacePresentationMode.DisplaySync, fireTvPresentationMode(30, testProfile = true, model = "AFTKRT"))
+    }
+
+    @Test fun adaptiveReleaseRetainsBufferedSlotsAcrossTwoMinutesOfDrift() {
+        val p = 16_683_350L
+        val baseline = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+        val clock = SurfacePresentationClock(60, SurfacePresentationMode.FireTvAdaptive, true)
+        var previous = 0L
+        var total = 0L
+        repeat(7200) { i ->
+            val media = i * 16_666_666L
+            val now = media + (i % 5) * 100_000L
+            val sample = DisplayRefresh(now / p * p, p)
+            baseline.next(media, now, sample)
+            val target = clock.next(media, now, sample)
+            assertEquals(baseline.expectedVsyncNs, clock.expectedVsyncNs)
+            assertTrue(target >= previous && target in (now + 1)..(now + p * 2))
+            assertTrue(target - now !in 8_000_000L..12_000_000L)
+            total += target - now
+            previous = target
+        }
+        assertTrue("mean lead ${total / 7200}", total / 7200 in 16_000_000L..18_000_000L)
+        val now = 130_000_000_000L
+        assertEquals(now + 16_666_666L, clock.next(0, now, DisplayRefresh(0, p)))
+        assertEquals(0L, clock.expectedVsyncNs)
+        repeat(10) {
+            val target = clock.next(it * p, now, DisplayRefresh(now, p))
+            assertTrue(target >= previous && target <= now + 2*p)
+            previous = target
+        }
+    }
+
+    @Test fun feedbackAdvancesWithinSlotAndJitterAddsBoundedReserve() {
+        val p = 16_683_350L
+        val clock = SurfacePresentationClock(60, SurfacePresentationMode.FireTvAdaptive, true)
+        val now = p / 3
+        assertEquals(now + p, clock.next(0, now, DisplayRefresh(0, p)))
+        val late = now + p + 800_000L
+        assertEquals(late + p + 200_000L, clock.next(p, late, DisplayRefresh(p, p)))
+        assertEquals(late + p + 16_000_000L,
+            clock.next(2*p, late + p, DisplayRefresh(2*p, p), 1_000_000L))
     }
 
     @Test fun shortLeadAveragesOneRefreshAcrossCallbackPhases() {
