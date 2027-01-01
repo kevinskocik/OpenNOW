@@ -1,0 +1,1 @@
+Balanced baseline | 4K60 HEVC 90 Mbps | MMAP | Steady90Repeat | 58.992 FPS displayed | 2.844 ms local event to NVST | 120.881 seconds

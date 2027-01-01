@@ -1,0 +1,4 @@
+build,frames,medianMs,p95Ms,p99Ms,gapsOver25Ms,gapsOver42Ms,maxMs
+SmoothInput90,7168,16.684,16.877,33.189,78,1,50.032
+Steady90,7052,16.684,17.115,33.371,175,7,317.044
+Steady90Repeat,7131,16.683,16.926,33.354,115,0,34.717

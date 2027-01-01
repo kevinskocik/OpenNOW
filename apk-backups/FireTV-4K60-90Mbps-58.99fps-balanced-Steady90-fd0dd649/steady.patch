@@ -1,0 +1,154 @@
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/MediaCodecSurfaceVideoDecoder.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/MediaCodecSurfaceVideoDecoder.kt
+@@ -340,7 +340,7 @@
+                                 if (present) {
+                                     val now = System.nanoTime()
+                                     val refresh = outputSurface?.refresh
+-                                    val target = presentationClock.nextSurfaceRelease(frame.timestampNs, now, refresh)
++                                    val target = presentationClock.next(frame.timestampNs, now, refresh)
+                                     renderTiming?.schedule(ptsUs, presentationClock.expectedVsyncNs, target, refresh?.periodNs ?: 0L, now)
+                                     if (fireTvNvst && presentationMode == SurfacePresentationMode.Immediate) {
+                                         decoder.releaseOutputBuffer(index, true)
+@@ -350,7 +350,7 @@
+                                     pipeline?.submitted(target, now, refresh?.periodNs ?: 0L, presentationClock.expectedVsyncNs,
+                                         if (pipeline.traceReleases && fireTvNvst && fps == 60 && presentationMode == SurfacePresentationMode.LowLatencyDisplaySync)
+                                             System.nanoTime() else 0L, false,
+-                                        frame.decodeEntryNs, frame.stageStartNs, callbackNs, lockedNs, presentationClock.originalTargetNs)
++                                        frame.decodeEntryNs, frame.stageStartNs, callbackNs, lockedNs)
+                                     if (renderTiming != null && target - now > 1_500_000_000L / fps.coerceAtLeast(1)) {
+                                         pipeline?.count(Count.extendedLead)
+                                     }
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/NvstTransport.kt
+@@ -245,7 +245,7 @@
+         { _, _ -> pipeline?.count(NvstVideoPipeline.Count.releaseTraceOverflow) }
+     ) else null
+     private val inputSendQueue = InputSendQueue()
+-    private val inputWorker = if (fastPath) null else ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
++    private val inputWorker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+         ArrayBlockingQueue(128), { task -> Thread({
+             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+             task.run()
+@@ -253,7 +253,7 @@
+ 
+     fun start() {
+         releaseLogger?.prestartCoreThread()
+-        if (inputTiming != null) inputWorker?.prestartCoreThread()
++        if (!fastPath && inputTiming != null) inputWorker.prestartCoreThread()
+         Thread({
+             try {
+                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+@@ -268,7 +268,7 @@
+                 stopped = true
+                 inputReady = false
+                 releaseLogger?.shutdownNow()
+-                inputWorker?.shutdownNow()
++                inputWorker.shutdownNow()
+                 microphone.stop()
+                 microphone.awaitStopped()
+                 runCatching { decoder?.release() }
+@@ -283,7 +283,7 @@
+         stopped = true
+         inputReady = false
+         releaseLogger?.shutdownNow()
+-        inputWorker?.shutdownNow()
++        inputWorker.shutdownNow()
+         NvstBridge.stop(handle)
+     }
+ 
+@@ -311,7 +311,7 @@
+         }
+         return inputSendQueue.submit(bytes, SystemClock.uptimeMillis(), stickSample, timing = timing) { packet ->
+             try {
+-                checkNotNull(inputWorker).execute {
++                inputWorker.execute {
+                     if (!inputSendQueue.claim(packet) || stopped || !inputReady) return@execute
+                     val now = SystemClock.uptimeMillis()
+                     val delayMs = now - packet.queuedAtMs
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
+@@ -49,32 +49,6 @@
+     private var jitterNs = 0L
+     var expectedVsyncNs = 0L
+         private set
+-
+-    var originalTargetNs = 0L
+-        private set
+-
+-    // Protect short callbacks without feeding the advance into the next
+-    // frame or changing the selected refresh.
+-    fun nextSurfaceRelease(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh?): Long {
+-        val previous = lastTargetNs
+-        val target = next(mediaNs, nowNs, refresh)
+-        originalTargetNs = target
+-        if (!fireTvNvst || !lowLatency || refresh == null ||
+-            lastPeriodNs !in 16_600_000L..16_750_000L || target - nowNs !in 1L until 8_000_000L
+-        ) return target
+-
+-        val period = lastPeriodNs
+-        val sampled = refresh.vsyncNs + Math.round((expectedVsyncNs - refresh.vsyncNs).toDouble() / period) * period
+-        // For the most vulnerable releases, allow another 1/48 tick only
+-        // when both clocks agree within 1/64 tick. Leave at least 5/48 tick
+-        // after the previous refresh on both grids, even on a catch-up pair.
+-        val urgent = target - nowNs < 6_000_000L &&
+-            kotlin.math.abs(sampled - expectedVsyncNs) <= period / 64
+-        val margin = if (urgent) period * 43 / 48 else period * 7 / 8
+-        val budget = if (urgent) period / 16 else period / 24
+-        val guard = maxOf(sampled, expectedVsyncNs) - margin
+-        return minOf(target, maxOf(nowNs, previous, guard, target - budget))
+-    }
+ 
+     fun next(mediaNs: Long, nowNs: Long, refresh: DisplayRefresh? = null): Long {
+         if (mode == SurfacePresentationMode.Immediate) return nowNs
+@@ -296,7 +270,6 @@
+     }
+ 
+     fun reset() {
+-        originalTargetNs = 0L
+         reserveUntilNs = 0L
+         lastTightSlotNs = 0L
+         shortLeadFrames = 0
+--- a/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
+@@ -5,41 +5,6 @@
+ import org.junit.Test
+ 
+ class SurfacePresentationClockTest {
+-    @Test fun tightFireTvReleasePreservesHistoryAndNeverDelays() {
+-        val p = 16_683_350L
+-        val base = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+-        val tuned = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+-        val random = kotlin.random.Random(5929)
+-        var changes = 0
+-        var urgent = 0
+-        var previous = 0L
+-        repeat(7200) { i ->
+-            val now = i*p + random.nextLong(p/16, 15*p/16)
+-            val refresh = DisplayRefresh(i*p, p)
+-            val old = base.next(i*p, now, refresh)
+-            val target = tuned.nextSurfaceRelease(i*p, now, refresh)
+-            assertEquals(old, tuned.originalTargetNs)
+-            assertEquals(base.expectedVsyncNs, tuned.expectedVsyncNs)
+-            assertTrue(target in maxOf(now, previous)..old)
+-            if (target < old) {
+-                changes++
+-                assertTrue(old-now < 8_000_000L)
+-                if (old-now < 6_000_000L) {
+-                    if (old-target > p/24) urgent++
+-                    assertTrue(old-target <= p/16)
+-                    assertTrue(target >= tuned.expectedVsyncNs - p*43/48)
+-                } else {
+-                    assertTrue(old-target <= p/24)
+-                    assertTrue(target >= tuned.expectedVsyncNs - p*7/8)
+-                }
+-            }
+-            previous = target
+-        }
+-        assertTrue(changes > 0 && urgent > 0)
+-        tuned.reset()
+-        assertEquals(0L, tuned.originalTargetNs)
+-    }
+-
+     @Test fun stableFireTvOutputImprovesLatchMarginWithinTheSameRefresh() {
+         val p = 16_683_350L
+         val tuned = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
