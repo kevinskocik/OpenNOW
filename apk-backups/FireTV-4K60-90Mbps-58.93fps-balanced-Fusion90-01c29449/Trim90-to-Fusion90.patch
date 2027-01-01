@@ -1,0 +1,119 @@
+--- a/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
++++ b/android/app/src/main/java/com/opencloudgaming/opennow/SurfacePresentationClock.kt
+@@ -39,7 +39,6 @@
+     private val adaptive = mode.adaptive
+     private val buffered = mode.buffered
+     private val lowLatency = mode == SurfacePresentationMode.LowLatencyDisplaySync
+-    private val leadControl = if (fireTvNvst && lowLatency && fps == 60) FireTvLeadControl() else null
+     private var reserveUntilNs = 0L
+     private var lastTightSlotNs = 0L
+     private var shortLeadFrames = 0
+@@ -125,7 +124,6 @@
+         val initial = if (next - nowNs < floor) next + period else next
+         var slot = initial
+         if (restart) {
+-            leadControl?.reset()
+             reserveUntilNs = 0L
+             shortLeadFrames = 0
+             lastTightSlotNs = 0L
+@@ -178,11 +176,10 @@
+                         maxOf(advance, period * 3 / 16)
+                     else -> advance
+                 }
+-                val baseline = maxOf(earliest, slot - releaseAdvance)
+-                lastTargetNs = leadControl?.adjust(baseline, slot, nowNs, period) ?: baseline
+-                // Track the clipped baseline separately so lead corrections
+-                // cannot accumulate through the phase slew on later frames.
+-                previousAdvanceNs = if (fireTvNvst) minOf(releaseAdvance, (slot - baseline).coerceAtLeast(0L))
++                lastTargetNs = maxOf(earliest, slot - releaseAdvance)
++                // A clipped release never used the full advance. Avoid carrying
++                // a fictitious shift into the next frame after a stall.
++                previousAdvanceNs = if (fireTvNvst) minOf(releaseAdvance, (slot - lastTargetNs).coerceAtLeast(0L))
+                     else advance
+                 return lastTargetNs
+             }
+@@ -270,7 +267,6 @@
+     }
+ 
+     fun reset() {
+-        leadControl?.reset()
+         reserveUntilNs = 0L
+         lastTightSlotNs = 0L
+         shortLeadFrames = 0
+@@ -284,42 +280,3 @@
+         lastPeriodNs = 0
+     }
+ }
+-
+-/** Tune eligibility within the selected refresh. Never block the codec callback.
+- * Use actual requested lead for feedback, including clipped and late releases.
+- */
+-private class FireTvLeadControl {
+-    private var totalNs = 0L
+-    private var frames = 0
+-    private var goalNs = 0L
+-    private var adjustmentNs = 0L
+-
+-    fun adjust(baseline: Long, midpoint: Long, now: Long, period: Long): Long {
+-        val step = period / 64
+-        adjustmentNs += (goalNs - adjustmentNs).coerceIn(-step, step)
+-        // Keep tight frames on Anchor90's path. Preserve the original minimum
+-        // advance, monotonic timestamps, and the two-period release ceiling.
+-        val target = if (midpoint - now > period + period / 32) {
+-            maxOf(baseline, minOf(baseline + adjustmentNs, midpoint - period / 8, now + 2 * period))
+-        } else baseline
+-
+-        totalNs += target - now
+-        if (++frames == 60) {
+-            val mean = totalNs / frames
+-            if (mean !in 20_000_000L..20_500_000L) {
+-                // Limit the total phase change to 1.67 ms at 60 Hz.
+-                goalNs = (goalNs + 20_250_000L - mean).coerceIn(0L, period / 10)
+-            }
+-            frames = 0
+-            totalNs = 0L
+-        }
+-        return target
+-    }
+-
+-    fun reset() {
+-        totalNs = 0L
+-        frames = 0
+-        goalNs = 0L
+-        adjustmentNs = 0L
+-    }
+-}
+--- a/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
++++ b/android/app/src/test/java/com/opencloudgaming/opennow/SurfacePresentationClockTest.kt
+@@ -5,31 +5,6 @@
+ import org.junit.Test
+ 
+ class SurfacePresentationClockTest {
+-    @Test fun stableEarlyFramesConvergeWithoutChangingVsyncOrCarryingAcrossReset() {
+-        val p = 16_683_350L
+-        val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+-        val leads = (0 until 240).map { i ->
+-            val now = i * p + p / 25
+-            val target = clock.next(i * p, now, DisplayRefresh(i * p, p))
+-            assertEquals((i + 2L) * p, clock.expectedVsyncNs)
+-            assertTrue(target <= clock.expectedVsyncNs - p / 2 - p / 8)
+-            target - now
+-        }
+-        assertTrue(leads.takeLast(60).average() in 20_000_000.0..20_500_000.0)
+-        clock.reset()
+-        assertEquals(leads.first(), clock.next(0, p / 25, DisplayRefresh(0, p)) - p / 25)
+-    }
+-
+-    @Test fun accumulatedCorrectionCannotDelayTightOutput() {
+-        val p = 16_683_350L
+-        val clock = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)
+-        repeat(180) { i ->
+-            clock.next(i * p, i * p + p / 25, DisplayRefresh(i * p, p))
+-        }
+-        val target = clock.next(180 * p, 180 * p + p * 7 / 10, DisplayRefresh(180 * p, p))
+-        assertEquals(182 * p - p / 2 - p / 3, target)
+-    }
+-
+     @Test fun stableFireTvOutputImprovesLatchMarginWithinTheSameRefresh() {
+         val p = 16_683_350L
+         val tuned = SurfacePresentationClock(60, SurfacePresentationMode.LowLatencyDisplaySync, true)

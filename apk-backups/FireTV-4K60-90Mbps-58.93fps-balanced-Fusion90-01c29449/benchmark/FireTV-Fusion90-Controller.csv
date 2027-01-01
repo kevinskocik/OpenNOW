@@ -1,0 +1,10 @@
+build,dispatchMaxMs,workerMaxMs,toJniOver16Pct,queueOver4Pct,queueMaxMs,events,over16,routingMaxMs,rejected,replaced
+SmoothInput90,34,6,0.672,0.584,9.631,,,,,
+Crest90,13,1,0.0,0.881,7.356,3734,0,4,0,0
+Shore90,111,1,0.051,0.7,11.293,3909,2,4,0,0
+Shore90Repeat,23,1,0.024,0.933,9.152,4086,1,6,0,0
+Shore90Third,18,2,0.049,0.623,7.108,4103,2,4,0,0
+Anchor90,19,3,0.047,0.904,12.535,4248,2,7,0,0
+Anchor90Repeat,19,1,0.024,0.745,7.121,4143,1,4,0,0
+Trim90,22,1,0.06,0.484,8.52,3329,2,4,0,0
+Fusion90,46,1,0.04,0.802,13.858,10021,4,5,0,0
